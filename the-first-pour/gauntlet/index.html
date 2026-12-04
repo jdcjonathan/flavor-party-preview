@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>The First Pour — Scene 3: The Visa Gauntlet (The Flavor Party)</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #241B12; height: 100%; overflow: hidden; }
+  #wrap { position: fixed; inset: 0; }
+  canvas { image-rendering: pixelated; image-rendering: crisp-edges; display: block; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game"></canvas></div>
+<script>
+'use strict';
+/* ============================================================
+   The First Pour — Act 1, Scene 3: "The Visa Gauntlet" (boss battle)
+   Script: subjects/pilot-game-script-draft.md v2, Scene 3.
+   Documents slide past; stamp EVIDENCE or EXTRAORDINARY correctly.
+   Documents about herself need a HELD stamp — the stamp gets heavier
+   each time: input resistance as the mechanical expression of
+   self-praise discomfort. No fail state; late docs loop back.
+   Zero dependencies. Palette: master-palette.json + brand anchors.
+   ============================================================ */
+
+const W = 2048, H = 1152;               // world = plate pixels
+const PAL = {
+  ink: '#241B12', paper: '#FAF7F2', paper2: '#F2EADF', accent: '#C03A2B',
+  amber: ['#E8B991', '#F29D5A', '#CA6717'], deep: '#8F3E0F',
+  eveWarm: '#AD8963', evePale: '#C3AB8C', glass: '#BAC6CA', ice: '#DEF5F7',
+  night: '#331507', eveDeep: '#846E58',
+};
+const REDUCED = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* camera: the desk at night, window edge in frame for the rain */
+const CAM = { x: 1130, y: 600, z: 1.5 };
+const ZONE_X = 840;                     // stamp zone (desk center)
+const LANE_Y = 780;                     // document conveyor line
+const DOC_W = 300, DOC_H = 120;
+const SLIDE_V = 150;                    // world px/s
+const RAIN_REGION = { x0: 1750, y0: 40, x1: 2040, y1: 560 };
+const STACK = { x: 660, y: 540 };       // towering paper stack on the desk
+
+/* ---- the documents (kind = correct stamp; heavy = hold threshold ms) ---- */
+const DOCS = [
+  { title: 'bank statements', kind: 'evidence' },
+  { title: 'event photos', kind: 'evidence' },
+  { title: 'your recipe journal', kind: 'extraordinary', heavy: 250 },
+  { title: 'a reference letter', kind: 'evidence' },
+  { title: 'the first sellout night', kind: 'extraordinary', heavy: 450 },
+  { title: 'a press clipping', kind: 'evidence' },
+  { title: 'a letter from a stranger who tasted it', kind: 'extraordinary', heavy: 700 },
+  { title: 'your own story, in your words', kind: 'extraordinary', heavy: 1000 },
+];
+
+const LINES = {
+  intro1: 'Chapter 7 of the paperwork: prove you\u2019re extraordinary.',
+  intro2: 'It feels like bragging in legalese.',
+  heavyHint: 'hold it — let the stamp sink.',
+  relief1: '\u2026he added to it. He didn\u2019t just sign it.',
+  relief2: 'Maybe the story was true the whole time. I just had to write it down.',
+};
+const HINT = '\u2190 evidence  ·  extraordinary \u2192   (hold for the ones about her)';
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const IMG = {};
+
+let view = { scale: 1, ww: 0, wh: 0 };
+let phase = 'intro';                    // 'intro' | 'play' | 'relief' | 'end'
+let startT = 0;
+let line = '', lineShown = 0, lineQueue = [];
+let docs = [], spawned = 0, stampedCount = 0;
+let spawnAt = 0;
+let held = null;                        // 'evidence' | 'extraordinary' while held
+let stampAnim = null;                   // {x, y, born, label, col}
+let wiggle = new Map();
+let rain = [];
+let firstHeavyHinted = false;
+let reliefCard = null;
+let lastTick = 0;
+
+function loadImage(src) {
+  return new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = src; });
+}
+
+async function boot() {
+  IMG.plate = await loadImage('assets/plate-night.png');
+  resize();
+  window.addEventListener('resize', resize);
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  canvas.addEventListener('pointerdown', onDown);
+  window.addEventListener('pointerup', onUp);
+  for (let i = 0; i < 36; i++) rain.push({ x: RAIN_REGION.x0 + Math.random() * (RAIN_REGION.x1 - RAIN_REGION.x0), y: RAIN_REGION.y0 + Math.random() * (RAIN_REGION.y1 - RAIN_REGION.y0), v: 380 + Math.random() * 260 });
+  say(LINES.intro1);
+  setTimeout(() => say(LINES.intro2), 4200);
+  startT = performance.now();
+  spawnAt = startT + 2600;
+  phase = 'play';
+  requestAnimationFrame(tick);
+}
+
+function resize() {
+  const ww = window.innerWidth, wh = window.innerHeight;
+  canvas.width = ww; canvas.height = wh;
+  const s = Math.min(ww / W, wh / H);
+  view = { scale: Math.max(0.25, Math.floor(s * 4) / 4), ww, wh };
+}
+
+function say(text) { line = text; lineShown = 0; }
+
+function onKeyDown(e) {
+  const k = e.key.toLowerCase();
+  if (phase === 'end' && (k === ' ' || k === 'enter')) { location.href = '../lab/'; return; }
+  if (k === 'arrowleft' || k === 'a') { e.preventDefault(); held = 'evidence'; }
+  if (k === 'arrowright' || k === 'd') { e.preventDefault(); held = 'extraordinary'; }
+}
+function onKeyUp(e) {
+  const k = e.key.toLowerCase();
+  if ((k === 'arrowleft' || k === 'a') && held === 'evidence') held = null;
+  if ((k === 'arrowright' || k === 'd') && held === 'extraordinary') held = null;
+}
+function onDown(e) {
+  if (phase === 'end') { location.href = '../lab/'; return; }
+  held = e.clientX < view.ww / 2 ? 'evidence' : 'extraordinary';
+}
+function onUp() { held = null; }
+
+/* ---- documents ---- */
+function spawnDoc(now) {
+  const d = DOCS[spawned % DOCS.length];
+  docs.push({
+    idx: spawned, title: d.title, kind: d.kind, heavy: d.heavy || 0,
+    x: W + 100, state: 'sliding', holdT: 0, stamped: null,
+  });
+  spawned++;
+  spawnAt = now + 2400;
+}
+
+function docInZone(d) { return Math.abs((d.x + DOC_W / 2) - ZONE_X) < 150; }
+
+function tryStamp(d, now) {
+  if (d.state !== 'sliding' || !docInZone(d) || !held) return;
+  if (held !== d.kind) {
+    wiggle.set(d.idx, now);             // gentle wrong-stamp wiggle, no penalty
+    return;
+  }
+  if (d.heavy) {
+    if (d.holdT < d.heavy) return;      // still sinking
+  }
+  d.state = 'stamped';
+  d.stamped = held;
+  stampedCount++;
+  stampAnim = { x: d.x + DOC_W / 2, y: LANE_Y + DOC_H / 2, born: now, label: held.toUpperCase(), col: held === 'extraordinary' ? PAL.accent : PAL.ink };
+  if (stampedCount >= DOCS.length) startRelief(now);
+}
+
+function startRelief(now) {
+  phase = 'relief';
+  held = null;
+  // the letter comes back with MORE praise added — already stamped
+  setTimeout(() => {
+    reliefCard = { x: W + 100, born: performance.now() };
+    say(LINES.relief1);
+    setTimeout(() => say(LINES.relief2), 3800);
+    setTimeout(() => { phase = 'end'; }, 7600);
+  }, 1200);
+}
+
+/* ---- tick ---- */
+function tick(now) {
+  const dt = lastTick ? Math.min(50, now - lastTick) : 16;
+  lastTick = now;
+
+  if (line && lineShown < line.length) lineShown = Math.min(line.length, lineShown + dt / 28);
+
+  if (phase === 'play') {
+    if (spawned < DOCS.length && now >= spawnAt) spawnDoc(now);
+    for (const d of docs) {
+      if (d.state === 'sliding') {
+        d.x -= SLIDE_V * dt / 1000;
+        if (d.x + DOC_W < -80) d.x = W + 100;    // missed it — it comes back around
+        if (d.heavy && docInZone(d) && !firstHeavyHinted) { firstHeavyHinted = true; say(LINES.heavyHint); }
+        if (held && docInZone(d)) {
+          if (held === d.kind && d.heavy) {
+            d.holdT += dt;                        // the heavy stamp sinks slowly
+            tryStamp(d, now);
+          } else if (held === d.kind) {
+            tryStamp(d, now);
+          } else {
+            tryStamp(d, now);                     // wrong side = wiggle
+          }
+        }
+      } else if (d.state === 'stamped') {
+        d.x -= SLIDE_V * 1.8 * dt / 1000;         // filed away
+      }
+    }
+    docs = docs.filter(d => d.x + DOC_W > -200);
+  }
+
+  if (phase === 'relief' && reliefCard) {
+    reliefCard.x += (ZONE_X - 60 - reliefCard.x) * 0.04;
+  }
+
+  // rain falls in the window
+  for (const r of rain) {
+    r.y += r.v * dt / 1000;
+    r.x -= 40 * dt / 1000;
+    if (r.y > RAIN_REGION.y1) { r.y = RAIN_REGION.y0; r.x = RAIN_REGION.x0 + Math.random() * (RAIN_REGION.x1 - RAIN_REGION.x0); }
+  }
+
+  render(now);
+  requestAnimationFrame(tick);
+}
+
+/* ---- render ---- */
+function render(now) {
+  ctx.imageSmoothingEnabled = false;
+  ctx.fillStyle = PAL.night;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const s = view.scale * CAM.z;
+  ctx.setTransform(s, 0, 0, s, view.ww / 2 - CAM.x * s, view.wh / 2 - CAM.y * s);
+
+  ctx.drawImage(IMG.plate, 0, 0);
+
+  // rain on the window
+  ctx.fillStyle = PAL.glass;
+  for (const r of rain) ctx.fillRect(r.x, r.y, 3, 26);
+
+  // the towering stack of paper on the desk
+  const done = stampedCount / DOCS.length;
+  const stackH = 130 * (1 - done) + 14;
+  for (let i = 0; i < 6; i++) {
+    const w = 150 - i * 16, h = stackH / 6;
+    ctx.fillStyle = i % 2 ? PAL.paper2 : PAL.paper;
+    ctx.fillRect(STACK.x + i * 8, STACK.y + stackH - (i + 1) * h, w, h - 3);
+    ctx.strokeStyle = PAL.eveDeep; ctx.lineWidth = 2;
+    ctx.strokeRect(STACK.x + i * 8, STACK.y + stackH - (i + 1) * h, w, h - 3);
+  }
+
+  // stamp zone marker
+  ctx.strokeStyle = PAL.accent;
+  ctx.lineWidth = 3;
+  ctx.setLineDash([12, 8]);
+  ctx.strokeRect(ZONE_X - 160, LANE_Y - 12, 320, DOC_H + 24);
+  ctx.setLineDash([]);
+
+  // documents
+  ctx.textBaseline = 'top';
+  for (const d of docs) {
+    const wig = wiggle.has(d.idx) && now - wiggle.get(d.idx) < 350 ? Math.sin((now - wiggle.get(d.idx)) / 30) * 8 : 0;
+    const dx = d.x + wig;
+    ctx.fillStyle = PAL.paper;
+    ctx.fillRect(dx, LANE_Y, DOC_W, DOC_H);
+    ctx.strokeStyle = PAL.ink; ctx.lineWidth = 3;
+    ctx.strokeRect(dx, LANE_Y, DOC_W, DOC_H);
+    ctx.fillStyle = PAL.eveDeep;
+    for (let i = 0; i < 4; i++) ctx.fillRect(dx + 22, LANE_Y + 24 + i * 20, DOC_W - 44, 6);
+    ctx.fillStyle = PAL.ink;
+    ctx.font = '20px monospace';
+    let title = d.title;
+    while (ctx.measureText(title).width > DOC_W - 40 && title.length > 4) title = title.slice(0, -2);
+    if (title !== d.title) title = title.slice(0, -1) + '\u2026';
+    ctx.fillText(title, dx + 20, LANE_Y + DOC_H - 32);
+    if (d.stamped) {
+      ctx.save();
+      ctx.translate(dx + DOC_W - 96, LANE_Y + 34);
+      ctx.rotate(-0.12);
+      ctx.strokeStyle = d.stamped === 'extraordinary' ? PAL.accent : PAL.ink;
+      ctx.lineWidth = 4;
+      ctx.strokeRect(-4, -4, 100, 30);
+      ctx.font = 'bold 18px monospace';
+      ctx.fillStyle = d.stamped === 'extraordinary' ? PAL.accent : PAL.ink;
+      ctx.fillText(d.stamped === 'extraordinary' ? 'EXTRAORD.' : 'EVIDENCE', 0, 2);
+      ctx.restore();
+    }
+    // heavy doc: the stamp hovering above, sinking as you hold
+    if (d.state === 'sliding' && d.heavy && docInZone(d) && held === d.kind) {
+      const sink = d.holdT / d.heavy;
+      const sx = d.x + DOC_W / 2, sy = LANE_Y - 90 + sink * 84;
+      ctx.fillStyle = PAL.accent;
+      ctx.fillRect(sx - 34, sy, 68, 26);
+      ctx.fillRect(sx - 12, sy - 16, 24, 16);
+      ctx.fillStyle = PAL.paper;
+      ctx.font = 'bold 14px monospace';
+      ctx.fillText('HOLD', sx - 20, sy + 6);
+    }
+  }
+
+  // stamp flash
+  if (stampAnim && now - stampAnim.born < 260) {
+    const k = 1 - (now - stampAnim.born) / 260;
+    ctx.strokeStyle = stampAnim.col;
+    ctx.lineWidth = 6;
+    ctx.strokeRect(stampAnim.x - 70 * (2 - k), stampAnim.y - 30 * (2 - k), 140 * (2 - k), 60 * (2 - k));
+  }
+
+  // relief: the letter comes back with more praise added
+  if (reliefCard) {
+    ctx.fillStyle = PAL.paper;
+    ctx.fillRect(reliefCard.x, LANE_Y - 20, 320, 150);
+    ctx.strokeStyle = PAL.ink; ctx.lineWidth = 3;
+    ctx.strokeRect(reliefCard.x, LANE_Y - 20, 320, 150);
+    ctx.fillStyle = PAL.ink;
+    ctx.font = '24px monospace';
+    ctx.fillText('the letter, returned', reliefCard.x + 22, LANE_Y + 4);
+    ctx.save();
+    ctx.translate(reliefCard.x + 200, LANE_Y + 60);
+    ctx.rotate(-0.12);
+    ctx.strokeStyle = PAL.accent; ctx.lineWidth = 4;
+    ctx.strokeRect(-4, -4, 118, 34);
+    ctx.fillStyle = PAL.accent;
+    ctx.font = 'bold 18px monospace';
+    ctx.fillText('EXTRAORD.', 0, 4);
+    ctx.restore();
+    ctx.fillStyle = PAL.deep;
+    ctx.font = 'italic 20px monospace';
+    ctx.fillText('+ a paragraph of new praise', reliefCard.x + 22, LANE_Y + 92);
+  }
+
+  // screen-space UI
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (line) {
+    ctx.font = '15px monospace';
+    const shown = line.slice(0, Math.floor(lineShown));
+    const tw = ctx.measureText(shown).width;
+    const cx = view.ww / 2, cy = view.wh - 64;
+    ctx.fillStyle = PAL.paper;
+    ctx.strokeStyle = PAL.ink; ctx.lineWidth = 2;
+    chip(cx - tw / 2 - 14, cy - 20, tw + 28, 34);
+    ctx.fillStyle = PAL.ink;
+    ctx.fillText(shown, cx - tw / 2, cy + 2);
+  }
+  if (phase === 'play') {
+    ctx.font = '12px monospace';
+    ctx.fillStyle = 'rgba(250,247,242,0.6)';
+    const tw = ctx.measureText(HINT).width;
+    ctx.fillText(HINT, view.ww / 2 - tw / 2, view.wh - 22);
+    ctx.font = '13px monospace';
+    ctx.fillStyle = 'rgba(250,247,242,0.7)';
+    ctx.fillText('filed ' + stampedCount + ' / ' + DOCS.length, 18, 22);
+  }
+  if (phase === 'end') {
+    ctx.font = '16px monospace';
+    const label = 'pour another batch \u2192';
+    const tw = ctx.measureText(label).width;
+    const cx = view.ww / 2, cy = 100;
+    ctx.fillStyle = PAL.paper;
+    ctx.strokeStyle = PAL.accent; ctx.lineWidth = 3;
+    chip(cx - tw / 2 - 18, cy - 24, tw + 36, 40);
+    ctx.fillStyle = PAL.accent;
+    ctx.fillText(label, cx - tw / 2, cy + 2);
+    ctx.font = '11px monospace';
+    ctx.fillStyle = 'rgba(250,247,242,0.55)';
+    const sub = 'Scene 4 is still being brewed — the lab is open';
+    ctx.fillText(sub, cx - ctx.measureText(sub).width / 2, cy + 30);
+  }
+}
+
+function chip(x, y, w, h) {
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(x, y, w, h, 8); else ctx.rect(x, y, w, h);
+  ctx.fill(); ctx.stroke();
+}
+
+boot();
+</script>
+</body>
+</html>

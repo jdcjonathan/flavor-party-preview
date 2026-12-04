@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>The First Pour — Act 1 (The Flavor Party)</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #241B12; height: 100%; overflow: hidden; }
+  #wrap { position: fixed; inset: 0; }
+  canvas { image-rendering: pixelated; image-rendering: crisp-edges; display: block; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game"></canvas></div>
+<script>
+'use strict';
+/* ============================================================
+   The First Pour — Act 1, Scene 1: "The Thrash" (tutorial)
+   Script: subjects/pilot-game-script-draft.md v2, Scene 1.
+   Frantic thought-bubbles vs the quiet jar. Walk to the jar.
+   Engine: home-lab POC patterns (locomotion, anchor geometry),
+   story layer added: dialogue typewriter, attention bubbles,
+   camera pull + zoom-to-task, handoff to the brew loop (Scene 2).
+   Zero dependencies. Palette: master-palette.json + brand anchors.
+   ============================================================ */
+
+const W = 2048, H = 1152;               // world coords = plate pixels
+const UPSCALE = 4;
+const FEET_Y = 1080;
+const HOME_X = 820;                     // at the desk
+const JAR = { x: 1552, y: 575, standX: 1380 };   // the quiet jar on the brewing table
+
+const PAL = {
+  ink: '#241B12', paper: '#FAF7F2', paper2: '#F2EADF', accent: '#C03A2B',
+  amber: ['#E8B991', '#F29D5A', '#CA6717'], deep: '#8F3E0F',
+  eveWarm: '#AD8963', evePale: '#C3AB8C', glass: '#BAC6CA', ice: '#DEF5F7',
+};
+const REDUCED = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+const IMG = {};
+const STRIPS = {
+  idle: { src: 'assets/host-idle-strip-205.png', frameW: 49, frameH: 205, frames: 4,
+          durations: [1800, 900, 400, 1500] },
+  walk: { src: 'assets/host-walk-strip-205-aa.png', frameW: 107, frameH: 213, frames: 16,
+          durations: Array(16).fill(150) },
+};
+
+/* ---- story script (Scene 1) ---- */
+const LINES = [
+  { t: 600,  text: 'Monday: focus on one thing.' },
+  { t: 4500, text: 'Tuesday: …that was not the thing.' },
+  { t: 8500, text: 'Too many tabs open — in the browser, and in my head.' },
+];
+const FINAL_LINE = '…except this. This just sits here, quietly becoming something.';
+const BUBBLES = ['O1 paperwork', 'the zine', 'Calgary debrief', 'malt experiments', 'event budget'];
+const BUBBLE_MS = 11000, BUBBLE_GAP_MS = 3500;
+const BUBBLE_SPOTS = [   // over the desk / laptop — the frantic side
+  { x: 700, y: 420 }, { x: 950, y: 350 }, { x: 800, y: 520 }, { x: 1010, y: 470 }, { x: 660, y: 560 },
+];
+const HINT = 'WASD / arrows / tap the floor — walk';
+
+/* ---- state ---- */
+let phase = 'story';        // 'story' | 'ending' | 'handoff'
+let startT = 0;
+let posX = HOME_X, facing = 1;
+let clip = 'idle', frameIdx = 0, frameStart = 0;
+let walkTarget = null;
+let lineIdx = 0, lineShown = 0;
+let finalLine = null, finalShown = 0;
+let bubbles = [];           // {text, x, y, born, popped, popAt}
+let hintOn = false;
+const keysDown = new Set();
+let cam = { x: 1024, y: 576, z: 1 };            // camera center + zoom
+let camGoal = { x: 1024, y: 576, z: 1 };
+let view = { scale: 1, ox: 0, oy: 0 };
+let lastTick = 0;
+
+const WALK_STEP = 8 * UPSCALE;
+const KEY_DIRS = { a: -1, arrowleft: -1, d: 1, arrowright: 1 };
+
+function loadImage(src) {
+  return new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = src; });
+}
+
+async function boot() {
+  IMG.plate = await loadImage('assets/plate.png');
+  await Promise.all(Object.entries(STRIPS).map(async ([k, s]) => { IMG[k] = await loadImage(s.src); }));
+  resize();
+  window.addEventListener('resize', resize);
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', e => keysDown.delete(e.key.toLowerCase()));
+  window.addEventListener('blur', () => keysDown.clear());
+  canvas.addEventListener('pointerdown', onTap);
+  startT = performance.now();
+  requestAnimationFrame(tick);
+}
+
+function resize() {
+  const ww = window.innerWidth, wh = window.innerHeight;
+  canvas.width = ww; canvas.height = wh;
+  const s = Math.min(ww / W, wh / H);
+  view = { scale: Math.max(0.25, Math.floor(s * 4) / 4), ww, wh };
+}
+
+function worldFromScreen(px, py) {
+  // invert: screen -> world (camera transform)
+  const s = view.scale * cam.z;
+  return { x: (px - view.ww / 2) / s + cam.x, y: (py - view.wh / 2) / s + cam.y };
+}
+
+function onTap(e) {
+  if (phase === 'handoff') { tryHandoff(); return; }
+  if (phase !== 'story') return;
+  const p = worldFromScreen(e.clientX, e.clientY);
+  if (p.y > 880) walkTarget = Math.max(250, Math.min(1760, p.x));
+}
+
+function onKeyDown(e) {
+  const k = e.key.toLowerCase();
+  if (phase === 'handoff' && (k === ' ' || k === 'enter')) { tryHandoff(); return; }
+  if (!(k in KEY_DIRS)) return;
+  e.preventDefault();
+  keysDown.add(k);
+}
+
+function tryHandoff() {
+  // Scene 2 = the brew loop. Relative when hosted from a common root.
+  try { localStorage.setItem('tfp_act1_scene1', 'done'); } catch (e) {}
+  window.location.href = './lab/';
+}
+
+/* ---- tick ---- */
+function tick(now) {
+  const dt = lastTick ? Math.min(50, now - lastTick) : 16;
+  lastTick = now;
+  const t = now - startT;
+
+  // story beats
+  if (phase === 'story') {
+    if (lineIdx < LINES.length && t >= LINES[lineIdx].t) { lineIdx++; lineShown = 0; }
+    if (lineIdx > 0 && lineIdx <= LINES.length) lineShown = Math.min(LINES[lineIdx - 1].text.length, lineShown + dt / 28);
+    if (!hintOn && t >= 10000) hintOn = true;
+    if (t >= BUBBLE_MS && bubbles.length < BUBBLES.length
+        && t >= BUBBLE_MS + bubbles.length * BUBBLE_GAP_MS) {
+      const i = bubbles.length;
+      bubbles.push({ text: BUBBLES[i], x: BUBBLE_SPOTS[i].x, y: BUBBLE_SPOTS[i].y, born: now, popped: false, popAt: 0 });
+      if (!REDUCED) {
+        // each bubble pulls the camera slightly toward it, then it drifts back
+        camGoal.x = 1024 + (BUBBLE_SPOTS[i].x - 1024) * 0.10;
+        camGoal.y = 576 + (BUBBLE_SPOTS[i].y - 576) * 0.10;
+        setTimeout(() => { if (phase === 'story') { camGoal.x = 1024; camGoal.y = 576; } }, 1400);
+      }
+    }
+  }
+
+  // movement (story phase only)
+  if (phase === 'story') {
+    let dir = 0;
+    for (const k of keysDown) dir += KEY_DIRS[k] || 0;
+    dir = Math.sign(dir);
+    if (dir !== 0) walkTarget = null;
+    else if (walkTarget !== null) dir = Math.sign(walkTarget - posX);
+    const moving = dir !== 0 && !(walkTarget !== null && Math.abs(walkTarget - posX) < WALK_STEP);
+    const c = STRIPS[moving ? 'walk' : 'idle'];
+    if ((moving ? 'walk' : 'idle') !== clip) { clip = moving ? 'walk' : 'idle'; frameIdx = 0; frameStart = now; }
+    if (now - frameStart >= c.durations[frameIdx]) {
+      frameStart = now;
+      frameIdx = (frameIdx + 1) % c.frames;
+      if (moving) {
+        facing = dir;
+        posX += dir * WALK_STEP;
+        if (walkTarget !== null && ((dir > 0 && posX >= walkTarget) || (dir < 0 && posX <= walkTarget))) {
+          posX = walkTarget; walkTarget = null;
+        }
+      }
+    }
+    // arrival at the jar
+    if (posX >= JAR.standX) startEnding(now);
+  } else if (phase === 'ending') {
+    // settle to idle facing the jar
+    if (clip !== 'idle') { clip = 'idle'; frameIdx = 0; frameStart = now; }
+    const c = STRIPS.idle;
+    if (now - frameStart >= c.durations[frameIdx]) { frameStart = now; frameIdx = (frameIdx + 1) % c.frames; }
+    facing = 1;
+  }
+
+  // camera easing
+  if (!REDUCED) {
+    cam.x += (camGoal.x - cam.x) * 0.04;
+    cam.y += (camGoal.y - cam.y) * 0.04;
+    cam.z += (camGoal.z - cam.z) * 0.03;
+  } else { cam.x = camGoal.x; cam.y = camGoal.y; cam.z = camGoal.z; }
+  // never show past the plate's edges
+  const vw = view.ww / (view.scale * cam.z), vh = view.wh / (view.scale * cam.z);
+  cam.x = Math.min(Math.max(cam.x, Math.min(vw / 2, W / 2)), Math.max(W - vw / 2, W / 2));
+  cam.y = Math.min(Math.max(cam.y, Math.min(vh / 2, H / 2)), Math.max(H - vh / 2, H / 2));
+
+  render(now);
+  requestAnimationFrame(tick);
+}
+
+function startEnding(now) {
+  phase = 'ending';
+  posX = JAR.standX;
+  walkTarget = null; keysDown.clear();
+  finalLine = FINAL_LINE; finalShown = 0;
+  // bubbles pop away, newest first, then the camera zooms to the jar
+  const order = bubbles.map((b, i) => i).reverse();
+  order.forEach((bi, k) => {
+    setTimeout(() => { bubbles[bi].popped = true; bubbles[bi].popAt = performance.now(); }, 400 + k * 160);
+  });
+  setTimeout(() => { camGoal = { x: 1470, y: 700, z: 2.1 }; }, 900);
+  setTimeout(() => { phase = 'handoff'; }, REDUCED ? 1800 : 3800);
+}
+
+/* ---- render ---- */
+function render(now) {
+  ctx.imageSmoothingEnabled = false;
+  ctx.fillStyle = PAL.ink;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const s = view.scale * cam.z;
+  ctx.setTransform(s, 0, 0, s, view.ww / 2 - cam.x * s, view.wh / 2 - cam.y * s);
+
+  ctx.drawImage(IMG.plate, 0, 0);
+
+  // her shadow + sprite
+  const c = STRIPS[clip];
+  const fw = c.frameW * UPSCALE, fh = c.frameH * UPSCALE;
+  ctx.fillStyle = 'rgba(36,27,18,0.28)';
+  ctx.beginPath();
+  ctx.ellipse(posX, FEET_Y - 6, fw * 0.34, 14, 0, 0, Math.PI * 2);
+  ctx.fill();
+  const sx = frameIdx * c.frameW;
+  if (facing === 1) ctx.drawImage(IMG[clip], sx, 0, c.frameW, c.frameH, posX - fw / 2, FEET_Y - fh, fw, fh);
+  else {
+    ctx.save(); ctx.translate(posX, 0); ctx.scale(-1, 1);
+    ctx.drawImage(IMG[clip], sx, 0, c.frameW, c.frameH, -fw / 2, FEET_Y - fh, fw, fh);
+    ctx.restore();
+  }
+
+  // thought bubbles (world space — the camera pulls with them)
+  for (const b of bubbles) {
+    const age = now - b.born;
+    let sc = 1;
+    if (b.popped) {
+      sc = Math.max(0, 1 - (now - b.popAt) / 150);
+      if (sc <= 0) continue;
+    } else if (age < 300) {
+      const k = age / 300;                       // ease-out-back pop-in
+      sc = 1 + 1.7 * (Math.pow(k - 1, 3) + 0.5 * Math.pow(k - 1, 2)) + 0.0;
+      sc = Math.max(0.1, sc);
+    } else if (!REDUCED) {
+      sc = 1 + 0.06 * Math.sin(now / 280 + b.x);  // the demanding pulse the jar never joins
+    }
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    ctx.scale(sc, sc);
+    ctx.font = '30px monospace';
+    const tw = ctx.measureText(b.text).width;
+    ctx.fillStyle = PAL.paper;
+    ctx.strokeStyle = PAL.ink;
+    ctx.lineWidth = 3;
+    roundChip(-tw / 2 - 16, -24, tw + 32, 44, 12);
+    ctx.fillStyle = PAL.eveWarm;
+    ctx.fillText(b.text, -tw / 2, 7);
+    // demand tick
+    ctx.fillStyle = PAL.accent;
+    ctx.fillRect(-tw / 2 - 16, -24, 6, 6);
+    ctx.restore();
+  }
+
+  // screen-space UI
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const line = phase === 'story' && lineIdx > 0 ? LINES[lineIdx - 1].text.slice(0, Math.floor(lineShown))
+    : (finalLine ? finalLine.slice(0, Math.floor(finalShown)) : '');
+  if (finalLine) finalShown = Math.min(finalLine.length, finalShown + 16 / 28);
+  if (line) {
+    ctx.font = '15px monospace';
+    const tw = ctx.measureText(line).width;
+    const cx = view.ww / 2, cy = view.wh - 64;
+    ctx.fillStyle = PAL.paper;
+    ctx.strokeStyle = PAL.ink; ctx.lineWidth = 2;
+    roundChipScreen(cx - tw / 2 - 14, cy - 20, tw + 28, 34, 8);
+    ctx.fillStyle = PAL.ink;
+    ctx.fillText(line, cx - tw / 2, cy + 2);
+  }
+  if (hintOn && phase === 'story') {
+    ctx.font = '12px monospace';
+    ctx.fillStyle = 'rgba(250,247,242,0.6)';
+    const tw = ctx.measureText(HINT).width;
+    ctx.fillText(HINT, view.ww / 2 - tw / 2, view.wh - 22);
+  }
+  if (phase === 'handoff') {
+    ctx.font = '16px monospace';
+    const label = 'the first batch →';
+    const tw = ctx.measureText(label).width;
+    const cx = view.ww / 2, cy = view.wh - 170;
+    ctx.fillStyle = PAL.paper;
+    ctx.strokeStyle = PAL.accent; ctx.lineWidth = 3;
+    roundChipScreen(cx - tw / 2 - 18, cy - 24, tw + 36, 40, 6);
+    ctx.fillStyle = PAL.accent;
+    ctx.fillText(label, cx - tw / 2, cy + 2);
+    ctx.font = '11px monospace';
+    ctx.fillStyle = 'rgba(250,247,242,0.55)';
+    const sub = 'enter / tap to continue to the lab';
+    ctx.fillText(sub, cx - ctx.measureText(sub).width / 2, cy + 30);
+  }
+}
+
+function roundChip(x, y, w, h, r) {   // world-space chip
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(x, y, w, h, r); else ctx.rect(x, y, w, h);
+  ctx.fill(); ctx.stroke();
+}
+function roundChipScreen(x, y, w, h, r) { roundChip(x, y, w, h, r); }
+
+boot();
+</script>
+</body>
+</html>

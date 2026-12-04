@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>The Flavor Party — Home Lab (POC)</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #241B12; height: 100%; overflow: hidden; }
+  #wrap { position: relative; width: 100vw; height: 100vh; display: flex; align-items: center; justify-content: center; }
+  canvas { image-rendering: pixelated; image-rendering: crisp-edges; cursor: default; }
+  #hint {
+    position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
+    font: 12px/1.4 monospace; color: #F2EADF; opacity: 0.55; letter-spacing: 0.5px;
+    background: rgba(36,27,18,0.55); padding: 6px 12px; border-radius: 3px; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="stage"></canvas>
+  <div id="hint">WASD / arrows to walk · click the big jar to stir · the bottles to burp · the desk to pour · Jaclyn to sip · camera to celebrate · couch to stretch</div>
+</div>
+<script>
+'use strict';
+/* ============================================================
+   The Flavor Party — Home Lab POC
+   plate -> sprite -> locomotion -> verb -> companion ambience
+   All clips: PNG strips + timing data below (source of truth:
+   assets/sprites/*.json in the project directory)
+   ============================================================ */
+
+const PLATE_SRC = 'assets/plate.webp';
+const PLATE_W = 2048, PLATE_H = 1152;
+const UPSCALE = 4;                    // sprite native -> plate pixels
+const ANCHOR = { cx: 900, feetY: 1080 };
+
+// clip registry: frameW/frameH = strip cell size (AA clips are on a 213px
+// canvas vs the legacy 205px — content is bottom-aligned in both, so the
+// feet anchor is consistent; frameH defaults to 205)
+const CLIPS = {
+  idle: { src: 'assets/host-idle-strip-205.png', frameW: 49, frames: 4,
+          durations: [1800, 900, 400, 1500], loop: true },          // 13 breaths/min
+  walk: { src: 'assets/host-walk-strip-205-aa.png', frameW: 107, frameH: 213, frames: 16,
+          durations: Array(16).fill(150), loop: true },             // locomotion cycle
+  pour: { src: 'assets/host-pour-strip-205.png', frameW: 64, frames: 6,
+          durations: [150, 150, 150, 300, 150, 650], loop: false },
+  burp: { src: 'assets/host-burp-strip-205-aa.png', frameW: 69, frameH: 213, frames: 6,
+          durations: [200, 150, 200, 250, 600, 400], loop: false },  // fizz-hiss held 600ms
+  stir: { src: 'assets/host-stir-strip-205.png', frameW: 64, frames: 6,
+          durations: [125, 125, 125, 125, 125, 125], loop: false,  playthroughs: 2 },
+  sip:  { src: 'assets/host-sip-strip-205-aa.png',  frameW: 71, frameH: 213, frames: 6,
+          durations: Array(6).fill(150), loop: false },
+  celebrate: { src: 'assets/host-celebrate-strip-205-aa.png', frameW: 115, frameH: 213, frames: 8,
+          durations: Array(8).fill(150), loop: false },              // jump offsets baked into cells
+  stretchpour: { src: 'assets/host-stretchpour-strip-205-aa.png', frameW: 92, frameH: 213, frames: 10,
+          durations: Array(10).fill(150), loop: false },
+};
+
+// clickable hotspots in plate coordinates (2048x1152), measured against the
+// plate props — first match wins, so objects come before the floor.
+// stand = where she walks to before performing the verb (facing right).
+const HOTSPOTS = [
+  { name: 'bottles',   clip: 'burp',        x0: 1245, y0: 495, x1: 1455, y1: 690, stand: 1130, standY: 1080 },
+  { name: 'bigjar',    clip: 'stir',        x0: 1475, y0: 465, x1: 1630, y1: 690, stand: 1345, standY: 1080 },
+  { name: 'smalljars', clip: 'stir',        x0: 1110, y0: 540, x1: 1235, y1: 690, stand: 1130, standY: 1080 },
+  { name: 'desk',      clip: 'pour',        x0: 615,  y0: 450, x1: 1070, y1: 930, stand: 820,  standY: 1060 },
+  { name: 'camera',    clip: 'celebrate',   x0: 1150, y0: 250, x1: 1270, y1: 345, stand: 1200, standY: 1080 },
+  { name: 'couch',     clip: 'stretchpour', x0: 0,    y0: 590, x1: 660,  y1: 960, stand: 760,  standY: 1080 },
+  { name: 'host',      clip: 'sip',         x0: 780,  y0: 260, x1: 1020, y1: 445 },  // head/shoulders, no travel
+  { name: 'floor',     clip: 'walk',        x0: 60,   y0: 880, x1: 1990, y1: 1152 }, // walk to the clicked point
+];
+const ACCENT = '#C03A2B';   // reserved interaction accent (hover only)
+
+// locomotion tuning: walk cycle is 16 frames @150ms; stride-matched speed
+// (8 native px/frame = 32 plate px) so her feet don't slide.
+const HOME_X = ANCHOR.cx;
+const WALK_STEP_PX = 8 * UPSCALE;   // per walk frame
+const WALK_MIN_X = 250, WALK_MAX_X = 1760;
+const POSY_MIN = 1000, POSY_MAX = 1100;   // depth band for W/S (floor area)
+const POSY_STEP_PX = 4 * UPSCALE;         // depth move per walk frame
+const POSY_MID = (POSY_MIN + POSY_MAX) / 2;
+
+// grounding polish: footstep dust + depth scaling.
+// dust spawns on the two foot-plant frames of the 16-frame two-step cycle
+// (0-indexed: near-foot plant f5, far-foot plant f12).
+const DUST_PLANT_FRAMES = new Set([4, 11]);
+const DUST_MAX = 48;
+const DUST_LIFE_MS = 420;
+const DUST_RGB = '196,158,110';       // lightened floor-wood tone
+
+// object-bound verb effects: while she performs a verb, the object she is
+// using reacts on the plate (stir ripples the jar, pour fills a glass on
+// the desk, burp fizzes the bottles, celebrate flashes the camera).
+const POUR_GLASS = { x: 1040, y: 612, w: 12, h: 16 };   // desk surface, right of the jewellery stand
+const POUR_TOTAL_MS = 1450;                              // sum of pour durations
+const FX_MAX = 96;
+
+// companion auto-player: she potters on her own
+const AUTO_MIN_MS = 35000, AUTO_MAX_MS = 70000;
+const AUTO_POOL = ['sip', 'stir', 'burp', 'celebrate', 'stretchpour'];
+
+// soft wellness beat: one gentle bubble after 3 minutes, then every ~4 min
+const BREAK_FIRST_MS = 180000, BREAK_EVERY_MS = 240000;
+const BREAK_TEXT = 'stretch break? have a sip';
+
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+
+let plate = null;
+const stripImgs = {};   // name -> Image
+let view = { scale: 1, ox: 0, oy: 0 };
+
+let phase = 'idle';       // 'idle' | 'walk' | 'act'
+let current = 'idle';     // strip being drawn
+let posX = HOME_X;        // her feet-center x on the plate
+let posY = ANCHOR.feetY;  // her feet y on the plate (depth axis)
+let facing = 1;           // 1 = right, -1 = left (walk strip faces right)
+let walkTarget = null;    // x she is walking toward (null while keyboard-walking)
+let walkTargetY = null;   // y she eases to during a click-walk (depth-aware stand-points)
+let afterWalk = null;     // callback on arrival
+let actTarget = null;     // hotspot object she is acting on (for object fx)
+let actStart = 0;         // performance.now() at act begin
+let actJustStarted = false; // lets object fx fire a burst on the first act tick
+let pourLevel = 0;        // desk glass fill level (ramps during pour, decays after)
+let frameIdx = 0;
+let frameStart = 0;
+let playthroughsLeft = 0;
+let hoverSpot = null;
+let bubbleUntil = 0;
+const keysDown = new Set();
+const dust = [];          // {x, y, vx, vy, born, size}
+const fx = [];            // {x, y, vx, vy, born, life, rgb, size} | {ring, x, y, r0, dr, born, life, rgb}
+let lastTick = 0;
+let lastFizzEmit = 0;
+let lastBubbleEmit = 0;
+
+// depth scale: slightly smaller when she is farther up the floor.
+// snapped to eighths so the pixel grid survives (uniform NEAREST downscale).
+function depthScale() {
+  return posY < POSY_MID ? 0.875 : 1.0;
+}
+
+function pushFx(p) {
+  if (fx.length >= FX_MAX) fx.shift();
+  fx.push(p);
+}
+
+function spawnDust(fIdx) {
+  if (!DUST_PLANT_FRAMES.has(fIdx)) return;
+  const ds = depthScale();
+  // alternate the plant foot front/back relative to travel direction
+  const footSide = fIdx === 4 ? 1 : -1;
+  const fx0 = posX + footSide * facing * 22 * ds;
+  const fy = posY - 4;
+  const n = 3 + (Math.random() * 3 | 0);
+  for (let i = 0; i < n; i++) {
+    if (dust.length >= DUST_MAX) dust.shift();
+    dust.push({
+      x: fx0 + (Math.random() * 10 - 5),
+      y: fy + (Math.random() * 4 - 2),
+      vx: (-facing * (0.010 + Math.random() * 0.025)) ,   // kicked back vs travel
+      vy: -(0.015 + Math.random() * 0.03),
+      born: performance.now(),
+      size: (2 + (Math.random() * 3 | 0)) * ds,
+    });
+  }
+}
+
+// --- object-bound verb effects ---
+function emitObjectFx(now) {
+  const justStarted = actJustStarted;
+  actJustStarted = false;
+  if (phase !== 'act' || !actTarget) return;
+  const rect = actTarget;
+  const cx = (rect.x0 + rect.x1) / 2;
+
+  if (current === 'stir') {
+    // agitation bubbles rising inside the jar
+    if (now - lastBubbleEmit > 110) {
+      lastBubbleEmit = now;
+      pushFx({
+        x: rect.x0 + 15 + Math.random() * (rect.x1 - rect.x0 - 30),
+        y: rect.y1 - 14,
+        vx: (Math.random() - 0.5) * 0.012,
+        vy: -0.030 - Math.random() * 0.012,
+        born: now, life: 550, rgb: '226,169,93', size: 3,
+      });
+    }
+    // surface ripple at act start + once per stir cycle restart
+    if (justStarted || (frameIdx === 0 && frameStart === now)) {
+      pushFx({ ring: true, x: cx, y: rect.y0 + (rect.y1 - rect.y0) * 0.45,
+               r0: 6, dr: 42, born: now, life: 520, rgb: '226,169,93' });
+    }
+  } else if (current === 'burp') {
+    // fizz escaping the swing-top mouths
+    if (now - lastFizzEmit > 100) {
+      lastFizzEmit = now;
+      pushFx({
+        x: 1280 + Math.random() * 130,
+        y: rect.y0 + 12,
+        vx: (Math.random() - 0.5) * 0.014,
+        vy: -0.035 - Math.random() * 0.012,
+        born: now, life: 480, rgb: '240,225,190', size: 2.5,
+      });
+    }
+  } else if (current === 'celebrate') {
+    // camera flash burst at act start and at the jump peak frame
+    if (justStarted || (frameIdx === 5 && frameStart === now)) {
+      for (let i = 0; i < 10; i++) {
+        const a = (i / 10) * Math.PI * 2;
+        pushFx({
+          x: cx, y: (rect.y0 + rect.y1) / 2,
+          vx: Math.cos(a) * 0.055, vy: Math.sin(a) * 0.055,
+          born: now, life: 320, rgb: '252,244,220', size: 3,
+        });
+      }
+    }
+  }
+  // pour draws no particles — its glass fill is state-based (see drawObjectFx)
+}
+
+function stepFx(now, dt) {
+  for (let i = fx.length - 1; i >= 0; i--) {
+    const p = fx[i];
+    if (p.ring) { if (now - p.born > p.life) fx.splice(i, 1); continue; }
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    if (now - p.born > p.life) fx.splice(i, 1);
+  }
+  // desk glass: ramps up while pouring, then drains slowly afterwards
+  if (phase === 'act' && current === 'pour') {
+    pourLevel = Math.min(1, (now - actStart) / POUR_TOTAL_MS);
+  } else if (pourLevel > 0) {
+    pourLevel = Math.max(0, pourLevel - dt * 0.0005);
+  }
+}
+
+function drawObjectFx(now) {
+  // pour glass on the desk: outline + amber fill ramping with pour progress,
+  // lingering briefly then draining after she is done
+  if (pourLevel > 0.02) {
+    const g = POUR_GLASS;
+    ctx.fillStyle = 'rgba(230,220,200,0.85)';
+    // simple pixel glass outline
+    ctx.fillRect(g.x, g.y, 2, g.h);
+    ctx.fillRect(g.x + g.w - 2, g.y, 2, g.h);
+    ctx.fillRect(g.x, g.y + g.h - 2, g.w, 2);
+    const fillH = (g.h - 5) * pourLevel;
+    ctx.fillStyle = `rgba(226,169,93,${Math.min(0.9, pourLevel * 2).toFixed(3)})`;
+    ctx.fillRect(g.x + 2, g.y + g.h - 2 - fillH, g.w - 4, fillH);
+  }
+
+  for (const p of fx) {
+    const t = 1 - (now - p.born) / p.life;
+    if (p.ring) {
+      const r = p.r0 + p.dr * (1 - t);
+      ctx.fillStyle = `rgba(${p.rgb},${(t * 0.7).toFixed(3)})`;
+      const dots = 14;
+      for (let i = 0; i < dots; i++) {
+        const a = (i / dots) * Math.PI * 2;
+        ctx.fillRect(p.x + Math.cos(a) * r - 1.5, p.y + Math.sin(a) * r * 0.35 - 1.5, 3, 3);
+      }
+    } else {
+      ctx.fillStyle = `rgba(${p.rgb},${(t * 0.75).toFixed(3)})`;
+      ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+    }
+  }
+}
+
+function stepDust(now, dt) {
+  for (let i = dust.length - 1; i >= 0; i--) {
+    const p = dust[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 0.00012 * dt;           // light gravity so puffs settle
+    if (now - p.born > DUST_LIFE_MS) dust.splice(i, 1);
+  }
+}
+
+function drawDust(now) {
+  for (const p of dust) {
+    const t = 1 - (now - p.born) / DUST_LIFE_MS;
+    ctx.fillStyle = `rgba(${DUST_RGB},${(t * 0.55).toFixed(3)})`;
+    ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+  }
+}
+
+function loadImage(src) {
+  return new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => res(im);
+    im.onerror = rej;
+    im.src = src;
+  });
+}
+
+async function boot() {
+  plate = await loadImage(PLATE_SRC);
+  await Promise.all(Object.entries(CLIPS).map(async ([k, c]) => {
+    stripImgs[k] = await loadImage(c.src);
+  }));
+  resize();
+  window.addEventListener('resize', resize);
+  canvas.addEventListener('mousemove', onMove);
+  canvas.addEventListener('click', onClick);
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('blur', () => keysDown.clear());
+  scheduleAuto();
+  setTimeout(showBreak, BREAK_FIRST_MS);
+  requestAnimationFrame(tick);
+}
+
+function resize() {
+  const ww = window.innerWidth, wh = window.innerHeight;
+  const s = Math.min(ww / PLATE_W, wh / PLATE_H);
+  // snap to quarter-steps so the x4 pixel grid survives
+  const snapped = Math.max(0.25, Math.floor(s * 4) / 4);
+  view = { scale: snapped, ox: (ww - PLATE_W * snapped) / 2, oy: (wh - PLATE_H * snapped) / 2 };
+  canvas.width = ww; canvas.height = wh;
+}
+
+function platePoint(evt) {
+  return {
+    x: (evt.clientX - view.ox) / view.scale,
+    y: (evt.clientY - view.oy) / view.scale,
+  };
+}
+
+function spotAt(p) {
+  return HOTSPOTS.find(h => p.x >= h.x0 && p.x <= h.x1 && p.y >= h.y0 && p.y <= h.y1) || null;
+}
+
+function onMove(evt) {
+  hoverSpot = spotAt(platePoint(evt));
+  canvas.style.cursor = hoverSpot ? 'pointer' : 'default';
+}
+
+function onClick(evt) {
+  if (phase !== 'idle') return;               // one act at a time
+  const p = platePoint(evt);
+  const h = spotAt(p);
+  if (h) trigger(h, p);
+}
+
+// verb -> hotspot lookup (first hotspot that performs it)
+function spotFor(clipName) {
+  return HOTSPOTS.find(s => s.clip === clipName && s.stand !== undefined) || null;
+}
+
+function trigger(h, p) {
+  if (h.name === 'floor') {
+    const x = Math.max(WALK_MIN_X, Math.min(WALK_MAX_X, p.x));
+    startWalkTo(x, setIdle);
+  } else if (h.name === 'host') {
+    startAct('sip', null);                    // self-contained, no travel
+  } else {
+    startWalkTo(h.stand, () => startAct(h.clip, h), h.standY);
+  }
+}
+
+function setIdle() {
+  phase = 'idle';
+  current = 'idle';
+  actTarget = null;
+  frameIdx = 0;                               // idle has 4 frames — never carry a walk index over
+  frameStart = performance.now();
+}
+
+// --- keyboard free-walk (WASD / arrows) ---
+const KEY_DIRS = { a: [-1, 0], arrowleft: [-1, 0], d: [1, 0], arrowright: [1, 0],
+                   w: [0, -1], arrowup: [0, -1], s: [0, 1], arrowdown: [0, 1] };
+
+function freeWalkDir() {
+  let dx = 0, dy = 0;
+  for (const k of keysDown) { const d = KEY_DIRS[k]; if (d) { dx += d[0]; dy += d[1]; } }
+  return [Math.sign(dx), Math.sign(dy)];
+}
+
+function onKeyDown(e) {
+  const k = e.key.toLowerCase();
+  if (!KEY_DIRS[k]) return;
+  e.preventDefault();
+  keysDown.add(k);
+  if (phase === 'idle') {
+    phase = 'walk';
+    current = 'walk';
+    walkTarget = null;                        // free-walk: no destination
+    afterWalk = null;
+    frameIdx = 0;
+    frameStart = performance.now();
+  }
+  // during 'act' or a click-walk, keys are queued in keysDown but take
+  // effect only once she is free-walking or idle again
+}
+
+function onKeyUp(e) {
+  keysDown.delete(e.key.toLowerCase());
+}
+
+function startWalkTo(x, next, y) {
+  const needX = Math.abs(x - posX) >= WALK_STEP_PX;
+  const needY = y !== undefined && Math.abs(y - posY) >= POSY_STEP_PX;
+  if (!needX && !needY) { next(); return; }
+  walkTarget = needX ? x : null;
+  walkTargetY = needY ? y : null;
+  if (walkTarget === null) walkTarget = posX;   // y-only adjust: ease in place
+  afterWalk = next;
+  phase = 'walk';
+  current = 'walk';
+  facing = x > posX ? 1 : -1;
+  frameIdx = 0;
+  frameStart = performance.now();
+}
+
+function startAct(name, target) {
+  phase = 'act';
+  current = name;
+  actTarget = target || null;
+  actStart = performance.now();
+  actJustStarted = true;
+  // face the object she is using (left-facing = flipped strip); self verbs
+  // (sip, target null) keep whatever direction she was already facing
+  if (target) facing = Math.sign((target.x0 + target.x1) / 2 - posX) || 1;
+  frameIdx = 0;
+  frameStart = actStart;
+  playthroughsLeft = (CLIPS[name].playthroughs || 1) - 1;
+}
+
+function actFinished() {
+  // verb done -> walk home, then idle
+  startWalkTo(HOME_X, setIdle);
+}
+
+function scheduleAuto() {
+  const t = AUTO_MIN_MS + Math.random() * (AUTO_MAX_MS - AUTO_MIN_MS);
+  setTimeout(() => {
+    if (phase === 'idle') {
+      const clip = AUTO_POOL[Math.floor(Math.random() * AUTO_POOL.length)];
+      if (clip === 'sip') startAct('sip', null);
+      else {
+        const spot = spotFor(clip);
+        startWalkTo(spot.stand, () => startAct(clip, spot), spot.standY);
+      }
+    }
+    scheduleAuto();
+  }, t);
+}
+
+function showBreak() {
+  bubbleUntil = performance.now() + 6000;
+  setTimeout(showBreak, BREAK_EVERY_MS);
+}
+
+function tick(now) {
+  const dt = lastTick ? Math.min(50, now - lastTick) : 16;
+  lastTick = now;
+
+  // held movement keys take over whenever she is idle (covers keys already
+  // held when a click-walk or verb ends)
+  if (phase === 'idle') {
+    const [hdx, hdy] = freeWalkDir();
+    if (hdx !== 0 || hdy !== 0) {
+      phase = 'walk'; current = 'walk'; walkTarget = null; afterWalk = null;
+      frameIdx = 0; frameStart = now;
+    }
+  }
+  const clip = CLIPS[current];
+  if (frameIdx >= clip.frames) frameIdx = 0;  // defensive: never index past a strip
+  const dur = clip.durations[frameIdx];
+  if (now - frameStart >= dur) {
+    frameStart = now;
+    if (phase === 'walk') {
+      if (walkTarget !== null) {
+        // click-walk: stride toward the target (both axes; y = depth-aware stand)
+        if (Math.abs(walkTarget - posX) >= WALK_STEP_PX) {
+          const dir = walkTarget > posX ? 1 : -1;
+          facing = dir;
+          posX += dir * WALK_STEP_PX;
+        } else {
+          posX = walkTarget;
+        }
+        if (walkTargetY !== null) {
+          if (Math.abs(walkTargetY - posY) >= POSY_STEP_PX) posY += Math.sign(walkTargetY - posY) * POSY_STEP_PX;
+          else posY = walkTargetY;
+        }
+        const arrived = posX === walkTarget && (walkTargetY === null || posY === walkTargetY);
+        if (arrived) {
+          const next = afterWalk; afterWalk = null; walkTarget = null; walkTargetY = null;
+          next();
+        } else {
+          frameIdx = (frameIdx + 1) % CLIPS.walk.frames;
+          spawnDust(frameIdx);
+        }
+      } else {
+        // keyboard free-walk: follow held keys, stop when released
+        const [dx, dy] = freeWalkDir();
+        if (dx === 0 && dy === 0) {
+          setIdle();
+        } else {
+          if (dx !== 0) {
+            facing = dx;
+            posX = Math.max(WALK_MIN_X, Math.min(WALK_MAX_X, posX + dx * WALK_STEP_PX));
+          }
+          if (dy !== 0) {
+            posY = Math.max(POSY_MIN, Math.min(POSY_MAX, posY + dy * POSY_STEP_PX));
+          }
+          frameIdx = (frameIdx + 1) % CLIPS.walk.frames;
+          spawnDust(frameIdx);
+        }
+      }
+    } else {
+      frameIdx++;
+      if (frameIdx >= clip.frames) {
+        if (clip.loop) {
+          frameIdx = 0;
+        } else if (playthroughsLeft > 0) {
+          playthroughsLeft--; frameIdx = 0;
+        } else {
+          actFinished();
+        }
+      }
+    }
+  }
+
+  emitObjectFx(now);
+  stepDust(now, dt);
+  stepFx(now, dt);
+
+  ctx.imageSmoothingEnabled = false;
+  ctx.fillStyle = '#241B12';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(view.scale, 0, 0, view.scale, view.ox, view.oy);
+  ctx.drawImage(plate, 0, 0);
+
+  // hover outline (accent discipline: interaction rim only) — skip the floor band
+  if (hoverSpot && hoverSpot.name !== 'floor') {
+    ctx.strokeStyle = ACCENT;
+    ctx.lineWidth = 3;
+    ctx.setLineDash([10, 6]);
+    ctx.strokeRect(hoverSpot.x0, hoverSpot.y0, hoverSpot.x1 - hoverSpot.x0, hoverSpot.y1 - hoverSpot.y0);
+    ctx.setLineDash([]);
+  }
+
+  // soft shadow under the host, follows her and scales with depth
+  const ds = depthScale();
+  const active = CLIPS[current];
+  const cellH = active.frameH || 205;
+  const fw = active.frameW * UPSCALE * ds, fh = cellH * UPSCALE * ds;
+  const x0 = posX - fw / 2, y0 = posY - fh;
+  ctx.fillStyle = `rgba(36,27,18,${(0.28 * ds).toFixed(3)})`;
+  ctx.beginPath();
+  ctx.ellipse(posX, posY - 6, fw * 0.34, 14 * ds, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // host frame (flipped when walking left)
+  const img = stripImgs[current];
+  const sx = frameIdx * active.frameW;
+  if (facing === 1) {
+    ctx.drawImage(img, sx, 0, active.frameW, cellH, x0, y0, fw, fh);
+  } else {
+    ctx.save();
+    ctx.translate(posX, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(img, sx, 0, active.frameW, cellH, -fw / 2, y0, fw, fh);
+    ctx.restore();
+  }
+
+  // footstep dust renders above the floor but under nothing else
+  drawDust(now);
+
+  // object-bound verb effects (jar ripple, fizz, sparkles, pour glass)
+  drawObjectFx(now);
+
+  // wellness bubble
+  if (now < bubbleUntil) {
+    const bx = posX + 60, by = y0 - 30;
+    ctx.font = '22px monospace';
+    const tw = ctx.measureText(BREAK_TEXT).width;
+    ctx.fillStyle = '#FAF7F2';
+    ctx.fillRect(bx - 10, by - 26, tw + 20, 36);
+    ctx.fillStyle = '#241B12';
+    ctx.fillText(BREAK_TEXT, bx, by);
+  }
+
+  requestAnimationFrame(tick);
+}
+
+boot();
+</script>
+</body>
+</html>

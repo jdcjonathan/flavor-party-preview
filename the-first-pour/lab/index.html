@@ -1,0 +1,904 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>The Lab — Run Loop v3 (The Flavor Party)</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #241B12; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas {
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    touch-action: none;
+    background: #241B12;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+"use strict";
+/* ============================================================================
+   THE LAB — Run Loop v3 — "the batch is a run, the recipe is a build"
+   Pilot: The Flavor Party (game-led community building engine)
+   Spec: subjects/run-loop-v3-brief.md | rationale: subjects/viral-game-mechanics-research.md
+
+   v3 replaces v2's single-skill chain with a run structure:
+     1 ASSEMBLE  build the recipe (base + fruit + accent) — chance in the daily
+                 market rotation, skill in reading the flavor axes
+     2 EXECUTE   the pour — pure skill, sets the batch floor
+     3 WILD      fermentation rolls ONE legible sign (disclosed in the almanac);
+                 the player reads it and picks ONE response
+     4 REVEAL    three tasters resolve one at a time, Balatro-style anticipation,
+                 multiplier ticks up — never pre-shown
+     5 RESULT    Wordle-style share card + recipe-book discovery beat
+   Trust-first: no streaks, no punishment, analytics are console stubs.
+   Palette: assets/art-direction/master-palette.json (red = interaction only,
+   pink sprinkle allowed per D1). Zero deps, single file, timings in CONFIG.
+   ========================================================================= */
+
+const CONFIG = {
+  canvas: { w: 480, h: 270 },
+
+  execute: {
+    sweepMs: 1700,          // one sweep of the marker
+    bandCenter: 0.62,
+    bandWidth: 0.22,
+    minHoldMs: 300,
+    beatAfterMs: 900,       // pause after the pour lands
+  },
+
+  wild: {
+    dayMs: 1000,            // 5 days of timelapse
+    days: 5,
+    beatBeforeSignMs: 500,  // calm before the sign card
+  },
+
+  reveal: {
+    sipMs: 700,             // glass raised
+    anticipMs: 1100,        // the held breath — anticipation window
+    reactMs: 900,           // burst + multiplier tick
+    gapMs: 450,             // beat between tasters
+    tickMs: 650,            // multiplier count-up duration
+  },
+
+  result: { minReadMs: 1400 },
+  debug: true,           // exposes window.__G for playtest drivers
+};
+
+/* ---- Palette truth: assets/art-direction/master-palette.json ------------- */
+const PAL = {
+  amber:  ["#E8B991", "#F29D5A", "#CA6717"],
+  deep:   "#8F3E0F",
+  ink:    "#241B12",
+  paper:  "#FAF7F2",
+  paper2: "#F2EADF",
+  accent: "#C03A2B",   // interaction accents ONLY
+  pink:   "#E8A0AF",   // D1 sprinkle accent (wow reactions, NEW tag)
+  pinkD:  "#CD708A",
+  glass:  "#BAC6CA",
+  ice:    "#DEF5F7",
+  teal:   "#1F596F",
+  wood:   "#885935",
+  woodD:  "#6E472B",
+  leaf:   "#4F5F4C",
+  leafD:  "#2A2F25",
+  night:  "#331507",
+  eveMid: "#4D4236",
+  eveDeep: "#846E58",
+  eveWarm: "#AD8963",
+  evePale: "#C3AB8C",
+};
+
+// drinks always on the amber ramp (D-pink discipline): tone varies by base,
+// never by fruit — bug mid / tepache deep / kefir pale
+const DRINK_TONE = [PAL.amber[1], PAL.amber[2], PAL.amber[0]];
+const drinkTone = () => G.picks.base >= 0 ? DRINK_TONE[G.picks.base] : PAL.amber[1];
+
+const REDUCED = window.matchMedia &&
+  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+if (CONFIG.debug) window.__G = null;   // wired after G is defined
+
+/* ---- Analytics stubs (taste-map data layer; console only for now) -------- */
+const Analytics = {
+  log(event, data) {
+    console.log("[analytics]", event, Object.assign({ t: Math.round(performance.now()) }, data || {}));
+  },
+};
+
+/* ---- Recipe data: axes are sweet / tart / wild / fizz --------------------- */
+const BASES = [
+  { id: "bug",     name: "Ginger Bug",  sweet: 1, tart: 1, wild: 1, fizz: 2, col: "#F29D5A" },
+  { id: "tepache", name: "Tepache",     sweet: 2, tart: 1, wild: 1, fizz: 1, col: "#CA6717" },
+  { id: "kefir",   name: "Water Kefir", sweet: 1, tart: 2, wild: 0, fizz: 2, col: "#DEF5F7" },
+];
+const FRUITS = [
+  { id: "pineapple", name: "Pineapple",  sweet: 3, tart: 2, wild: 0, fizz: 0, col: "#E8B991" },
+  { id: "grape",     name: "Wild Grape", sweet: 2, tart: 1, wild: 2, fizz: 0, col: "#CD708A" },
+  { id: "guava",     name: "Guava",      sweet: 2, tart: 1, wild: 1, fizz: 0, col: "#E8A0AF" },
+];
+const ACCENTS = [
+  { id: "lime",   name: "Lime",   sweet: 0, tart: 3, wild: 0, fizz: 0, col: "#DEF5F7" },
+  { id: "ginger", name: "Ginger", sweet: 0, tart: 0, wild: 3, fizz: 1, col: "#F29D5A" },
+];
+
+/* Documented names only (per recipe-index); everything else is a silhouette
+   until discovered, then gets a procedural name. */
+const NAMED_RECIPES = {
+  "tepache-pineapple-ginger": "Dry Tepache",
+  "bug-grape-lime":           "Wild Grape",
+};
+
+/* Wild ferment signs — the disclosed chance table (almanac shows exactly this) */
+const SIGNS = [
+  { id: "warm",    name: "Warm night",       odds: "25%", fx: { fizz: 2 },          hint: "the ferment runs hot — fizz +2" },
+  { id: "sluggish",name: "Sluggish bug",     odds: "20%", fx: { sweet: 1, fizz: -1 }, hint: "slow day for the culture — sweet +1, fizz -1" },
+  { id: "ripe",    name: "Peak-ripe fruit",  odds: "20%", fx: { sweet: 1 },          hint: "sweet +1 (doubled if market-fresh)" },
+  { id: "storm",   name: "Storm coming",     odds: "15%", fx: { wild: 1, fizz: -1 }, hint: "pressure drops — wild +1, fizz -1" },
+  { id: "quiet",   name: "Quiet week",       odds: "20%", fx: {},                    hint: "nothing happens. lucky." },
+];
+const SIGN_WEIGHTS = [25, 20, 20, 15, 20];
+
+const RESPONSES = [
+  { id: "ride",  name: "Let it ride", fx: {},                 hint: "trust the bug" },
+  { id: "burp",  name: "Burp early",  fx: { fizz: -2 },       hint: "fizz -2 · kills geyser risk" },
+  { id: "chill", name: "Chill fast",  fx: { fizz: 1, sweet: -1 }, hint: "fizz +1 · sweet -1" },
+];
+const GEYSER_AT = 6;   // fizz at or above this = the last taster gets splashed
+
+/* Tasters: roles only, real names parked per D3 */
+const TASTERS = [
+  { name: "The Skeptic",     loves: "tart",  hair: "#241B12", skin: "#E8B991", top: "#1F596F" },
+  { name: "The Sweet Tooth", loves: "sweet", hair: "#6E472B", skin: "#F29D5A", top: "#CD708A" },
+  { name: "The Purist",      loves: "wild",  hair: "#4D4236", skin: "#E8B991", top: "#4F5F4C" },
+];
+
+const BASE_NICK = { bug: "Bug", tepache: "Tepache", kefir: "Kefir" };
+const AXIS_LABELS = ["sweet", "tart", "wild", "fizz"];
+const AXIS_COLORS = { sweet: "#F29D5A", tart: "#DEF5F7", wild: "#CD708A", fizz: "#BAC6CA" };
+
+/* ---- Persistence (collection layer) --------------------------------------- */
+function store(key, val) {
+  try {
+    if (val === undefined) { const v = localStorage.getItem("tfp_" + key); return v === null ? null : JSON.parse(v); }
+    localStorage.setItem("tfp_" + key, JSON.stringify(val));
+  } catch (e) { return null; }
+}
+
+/* ---- Canvas ---------------------------------------------------------------- */
+const W = CONFIG.canvas.w, H = CONFIG.canvas.h;
+const canvas = document.getElementById("game");
+
+/* ---- Canonical plate backdrops (palette-quantized; see run-log 2026-11-30) --- */
+const IMG = {};
+let assetsReady = false;
+{
+  const files = { labDay: "assets/plate-lab-day.png", labDusk: "assets/plate-lab-dusk.png",
+                  labNight: "assets/plate-lab-night.png", tasting: "assets/plate-tasting.png" };
+  let left = Object.keys(files).length;
+  for (const [k, s] of Object.entries(files)) {
+    const im = new Image();
+    im.onload = () => { IMG[k] = im; if (--left === 0) assetsReady = true; };
+    im.src = s;
+  }
+}
+
+// the plate jar's interior (lab plate, 480x270 game coords) — liquid + bubbles
+// live inside the painted jar; the painted cloth lid and glass rim stay visible
+const PLATE_JAR = { x: 262, y: 164, w: 86, h: 84 };   // interior, bottom = y 248
+const POUR_MOUTH = { x: 305, y: 152 };                // stream target at the lid gap
+const ctx = canvas.getContext("2d");
+canvas.width = W; canvas.height = H;
+
+function fitCanvas() {
+  const scale = Math.max(1, Math.floor(Math.min(window.innerWidth / W, window.innerHeight / H)));
+  canvas.style.width  = (W * scale) + "px";
+  canvas.style.height = (H * scale) + "px";
+}
+window.addEventListener("resize", fitCanvas);
+fitCanvas();
+
+/* ---- Kitchen geometry (coded scene) ---------------------------------------- */
+const FLOOR_Y = 240;
+const COUNTER = { x: 16, y: 168, w: 352, h: 84 };
+const WIN   = { x: 42, y: 22, w: 104, h: 92 };
+const SHELF = { x: 190, y: 46, w: 96 };
+const FRIDGE = { x: 388, y: 64, w: 76, h: 176 };
+const JAR   = { x: 178, y: 122, w: 40, h: 46 };
+const TASTER_X = [120, 210, 300];          // tasters behind the counter (even spacing; jar steps aside for the reveal)
+const JAR_SIDE_X = 36;                     // during the reveal the batch rests at the counter's left end
+const METER = { x: 70, y: 250, w: 340, h: 12 };
+
+/* ---- Game state -------------------------------------------------------------- */
+const G = {
+  phase: "intro", phaseT: 0,
+  overlay: null,                 // null | "book" | "almanac"
+  batchNo: (store("batchNo") || 0),
+  book: new Set(store("book") || []),
+  freshFruit: new Date().getDate() % FRUITS.length,   // daily market rotation
+  // run state
+  picks: { base: -1, fruit: -1, accent: -1 },
+  profile: null,                 // {sweet,tart,wild,fizz} after all modifiers
+  baseProfile: null,
+  quality: 0,                    // execution floor 0..1
+  sign: -1, response: -1,
+  geyser: false,
+  // execute
+  hold: false, holdT: 0, sweepT: 0, jarFill: 0, pourDone: false,
+  // wild
+  wildT: 0, signShown: false, dayNight: 0,
+  // reveal
+  revealT: 0, revealI: 0, tasterState: "sip", reactions: [],
+  mult: 1, multShown: 1, tickFrom: 1, tickT: -1, batchPoints: 0, score: 0,
+  newRecipe: false,
+  // result
+  resultT: 0, copied: false,
+  shake: 0,
+};
+
+const particles = [];
+let dialogue = null;
+if (CONFIG.debug) window.__G = G;
+function say(text) { dialogue = { text: text, shown: REDUCED ? text.length : 0 }; }
+
+function comboKey() {
+  return BASES[G.picks.base].id + "-" + FRUITS[G.picks.fruit].id + "-" + ACCENTS[G.picks.accent].id;
+}
+function recipeName(key) {
+  if (NAMED_RECIPES[key]) return NAMED_RECIPES[key];
+  const [b, f, a] = key.split("-");
+  const fruit = FRUITS.find(x => x.id === f), accent = ACCENTS.find(x => x.id === a);
+  return fruit.name.split(" ").pop() + "–" + accent.name + " " + BASE_NICK[b];
+}
+
+function computeProfile() {
+  const p = { sweet: 0, tart: 0, wild: 0, fizz: 0 };
+  const add = (o) => { for (const a of AXIS_LABELS) p[a] += o[a]; };
+  add(BASES[G.picks.base]); add(FRUITS[G.picks.fruit]); add(ACCENTS[G.picks.accent]);
+  if (G.picks.fruit === G.freshFruit) p.sweet += 1;   // market-fresh bonus, disclosed on the card
+  return p;
+}
+
+function applyFx(p, fx, sign) {
+  const q = Object.assign({}, p);
+  for (const k in fx) q[k] = Math.max(0, q[k] + fx[k]);
+  if (sign === "ripe" && G.picks.fruit === G.freshFruit) q.sweet += 1;   // ripe doubles when fresh
+  return q;
+}
+
+/* ---- Phase transitions ------------------------------------------------------- */
+function setPhase(p) { G.phase = p; G.phaseT = 0; buttons = []; }
+
+function startRun() {
+  G.batchNo += 1; store("batchNo", G.batchNo);
+  G.picks = { base: -1, fruit: -1, accent: -1 };
+  G.profile = null; G.baseProfile = null;
+  G.quality = 0; G.sign = -1; G.response = -1; G.geyser = false;
+  G.hold = false; G.holdT = 0; G.sweepT = 0; G.jarFill = 0; G.pourDone = false;
+  G.wildT = 0; G.signShown = false;
+  G.revealT = 0; G.revealI = 0; G.tasterState = "sip"; G.reactions = [];
+  G.mult = 1; G.multShown = 1; G.tickT = -1; G.batchPoints = 0; G.score = 0;
+  G.newRecipe = false; G.resultT = 0; G.copied = false; G.shake = 0;
+  particles.length = 0;
+  Analytics.log("run_started", { batch: G.batchNo });
+  setPhase("assemble");
+  say("Day " + G.batchNo + ". What are we brewing?");
+}
+
+function lockRecipe() {
+  G.baseProfile = computeProfile();
+  const key = comboKey();
+  G.newRecipe = !G.book.has(key);
+  Analytics.log("recipe_assembled", { key: key, fresh: G.picks.fruit === G.freshFruit, profile: G.baseProfile, known: !G.newRecipe });
+  setPhase("execute");
+  say(G.newRecipe ? "Nobody's ever made this one. HOLD to pour." : recipeName(key) + ". HOLD to pour.");
+}
+
+function resolvePour() {
+  const pos = sweepPos();
+  const d = Math.abs(pos - CONFIG.execute.bandCenter) / (CONFIG.execute.bandWidth / 2);
+  G.quality = Math.max(0, 1 - d);
+  G.pourDone = true;
+  Analytics.log("pour", { quality: Number(G.quality.toFixed(2)) });
+  bloom(JAR.x + JAR.w / 2, JAR.y + 18, G.quality > 0.6 ? PAL.amber[1] : PAL.amber[0], 8 + Math.round(G.quality * 18));
+  say(G.quality > 0.85 ? "A perfect pour. The bug blooms." : G.quality > 0.5 ? "Good pour." : "A thin pour. The bug notices everything.");
+}
+
+function rollSign() {
+  let r = Math.random() * 100, i = 0;
+  while (r > SIGN_WEIGHTS[i]) { r -= SIGN_WEIGHTS[i]; i++; }
+  G.sign = i;
+  G.signShown = true;
+  Analytics.log("sign_rolled", { sign: SIGNS[i].id });
+  say("The jar shows a sign…");
+}
+
+function chooseResponse(i) {
+  G.response = i;
+  let p = applyFx(G.baseProfile, SIGNS[G.sign].fx, SIGNS[G.sign].id);
+  p = applyFx(p, RESPONSES[i].fx);
+  G.profile = p;
+  G.geyser = p.fizz >= GEYSER_AT;
+  Analytics.log("wild_response", { response: RESPONSES[i].id, sign: SIGNS[G.sign].id, profile: p, geyser: G.geyser });
+  setPhase("reveal");
+  G.revealI = 0; G.tasterState = "sip"; G.revealT = 0;
+  G.batchPoints = Math.round(10 * (p.sweet + p.tart + p.wild) + G.quality * 20);
+  say("The table is waiting.");
+}
+
+function judgeTaster(i) {
+  const t = TASTERS[i];
+  const p = G.profile;
+  const s = p[t.loves] + 0.5 * (p.sweet + p.tart + p.wild - p[t.loves]) + G.quality * 2;
+  const tier = s >= 5.5 ? "wow" : s >= 3.5 ? "nod" : "meh";
+  return tier;
+}
+
+function resolveTaster() {
+  const i = G.revealI;
+  const splashed = G.geyser && i === TASTERS.length - 1;
+  const tier = splashed ? "splash" : judgeTaster(i);
+  G.reactions.push(tier);
+  const gain = tier === "wow" ? 1.0 : tier === "nod" ? 0.5 : tier === "splash" ? 0 : 0.2;
+  G.tickFrom = G.mult; G.mult += gain; G.tickT = 0;
+  if (splashed) {
+    G.shake = REDUCED ? 0 : 380;
+    for (let k = 0; k < (REDUCED ? 6 : 26); k++) {
+      particles.push({ x: GLASS_X[i], y: GLASS_TOP - 10, vx: (Math.random() - 0.5) * 0.1, vy: -0.06 - Math.random() * 0.08,
+        life: 0, maxLife: 800, color: PAL.amber[1], size: 2 + (k % 3) });
+    }
+    Analytics.log("taster_splashed", { taster: TASTERS[i].name });
+  } else {
+    const col = tier === "wow" ? PAL.pink : tier === "nod" ? PAL.amber[1] : PAL.glass;
+    bloom(GLASS_X[i], GLASS_TOP - 14, col, tier === "wow" ? 24 : tier === "nod" ? 12 : 5);
+    Analytics.log("taster_reaction", { taster: TASTERS[i].name, loves: TASTERS[i].loves, tier: tier });
+  }
+}
+
+function finishReveal() {
+  G.score = Math.round(G.batchPoints * G.mult);
+  const key = comboKey();
+  if (G.newRecipe) { G.book.add(key); store("book", Array.from(G.book)); }
+  Analytics.log("run_completed", { batch: G.batchNo, recipe: key, newRecipe: G.newRecipe,
+    profile: G.profile, reactions: G.reactions, mult: Number(G.mult.toFixed(1)), score: G.score });
+  setPhase("result");
+  say(G.newRecipe ? "New recipe discovered — it's in the book." : "The book remembers this one.");
+}
+
+function rating() {
+  const wows = G.reactions.filter(r => r === "wow").length;
+  if (wows === 3) return "TABLE UNANIMOUS";
+  if (G.score >= 200) return "THE ONE";
+  if (G.score >= 120) return "SIGNATURE POUR";
+  if (G.score >= 60) return "PROMISING";
+  return "FLAT — BUT HONEST";
+}
+
+function shareCard() {
+  const key = comboKey();
+  const sym = { meh: "□", nod: "◆", wow: "★", splash: "✸" };
+  const bar = (v) => "▓".repeat(Math.min(8, v)) + "░".repeat(Math.max(0, 8 - Math.min(8, v)));
+  const p = G.profile;
+  return [
+    "THE FLAVOR PARTY — batch #" + G.batchNo,
+    recipeName(key) + (G.newRecipe ? " (NEW!)" : ""),
+    "sweet " + bar(p.sweet) + " tart " + bar(p.tart),
+    "wild  " + bar(p.wild) + " fizz " + bar(p.fizz),
+    G.reactions.map(r => sym[r]).join(" ") + "  ×" + G.mult.toFixed(1) + "  " + G.score + "pts",
+    rating(),
+  ].join("\n");
+}
+
+/* ---- Input ------------------------------------------------------------------- */
+let buttons = [];
+
+function canvasPos(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * (W / r.width), y: (e.clientY - r.top) * (H / r.height) };
+}
+function inRect(x, y, r) { return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
+
+function primaryDown(x, y) {
+  for (const b of buttons) {
+    if (b.phase !== G.phase) continue;
+    if ((b.overlay || null) !== G.overlay) continue;
+    if (inRect(x, y, b)) { b.action(); return; }
+  }
+  if (G.overlay) { G.overlay = null; return; }   // tap anywhere else closes
+  switch (G.phase) {
+    case "intro": startRun(); break;
+    case "execute":
+      if (!G.pourDone) { G.hold = true; G.holdT = 0; }
+      break;
+  }
+}
+
+function primaryUp() {
+  if (G.phase === "execute" && G.hold) {
+    G.hold = false;
+    if (G.holdT >= CONFIG.execute.minHoldMs) resolvePour();
+  }
+}
+
+canvas.addEventListener("pointerdown", (e) => { e.preventDefault(); const p = canvasPos(e); primaryDown(p.x, p.y); });
+window.addEventListener("pointerup", () => primaryUp());
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+window.addEventListener("keydown", (e) => {
+  if (e.repeat) return;
+  if (e.code === "Escape" && G.overlay) { G.overlay = null; return; }
+  if (e.code === "Space" || e.code === "Enter") {
+    e.preventDefault();
+    if (G.phase === "intro") startRun();
+    else if (G.phase === "execute" && !G.pourDone) { G.hold = true; G.holdT = 0; }
+    else if (G.phase === "assemble" && allPicked()) lockRecipe();
+    else if (G.phase === "result" && G.resultT > CONFIG.result.minReadMs) startRun();
+  }
+  if (G.phase === "assemble" && !G.overlay) {
+    const n = Number(e.code.slice(-1));
+    if (e.code.startsWith("Digit")) {
+      if (n >= 1 && n <= 3) G.picks.base = n - 1;
+      if (n >= 4 && n <= 6) G.picks.fruit = n - 4;
+      if (n >= 7 && n <= 8) G.picks.accent = n - 7;
+    }
+  }
+  if (G.phase === "wild" && G.signShown && e.code.startsWith("Digit")) {
+    const n = Number(e.code.slice(-1));
+    if (n >= 1 && n <= 3) chooseResponse(n - 1);
+  }
+});
+window.addEventListener("keyup", (e) => {
+  if (e.code === "Space" || e.code === "Enter") primaryUp();
+});
+
+function allPicked() { return G.picks.base >= 0 && G.picks.fruit >= 0 && G.picks.accent >= 0; }
+function sweepPos() {
+  const t = (G.sweepT % (CONFIG.execute.sweepMs * 2)) / CONFIG.execute.sweepMs;
+  return t <= 1 ? t : 2 - t;
+}
+
+/* ---- Update --------------------------------------------------------------------
+   Rendering runs on rAF, but the SIMULATION must keep going when the tab is
+   hidden (backgrounded companion/idler mode is core to the D10 vision): a
+   watchdog interval steps the sim whenever rAF stalls, with a larger dt cap
+   so hidden time catches up at real speed. */
+let lastT = performance.now();
+function update(now) {
+  const cap = document.hidden ? 5000 : 50;
+  const dt = Math.min(cap, now - lastT); lastT = now;
+  G.phaseT += dt;
+  if (G.shake > 0) G.shake = Math.max(0, G.shake - dt);
+  if (dialogue && dialogue.shown < dialogue.text.length) dialogue.shown += dt / 28;
+
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 0.00004 * dt;
+    if (p.life > p.maxLife) particles.splice(i, 1);
+  }
+  if (G.tickT >= 0) {   // multiplier count-up
+    G.tickT += dt;
+    const k = Math.min(1, G.tickT / CONFIG.reveal.tickMs);
+    G.multShown = G.tickFrom + (G.mult - G.tickFrom) * k;
+    if (k >= 1) G.tickT = -1;
+  }
+
+  switch (G.phase) {
+    case "execute":
+      G.sweepT += dt;
+      if (G.hold) { G.holdT += dt; G.jarFill = Math.min(1, G.jarFill + 0.03 * dt); }
+      if (G.pourDone && G.phaseT > CONFIG.execute.beatAfterMs + (G.holdT || 0)) {
+        setPhase("wild");
+        say("Five days. The jar decides what it wants to be.");
+      }
+      break;
+
+    case "wild": {
+      G.wildT += dt;
+      const cyc = (G.wildT % (CONFIG.wild.dayMs * 2)) / CONFIG.wild.dayMs;
+      G.dayNight = cyc < 1 ? cyc : 2 - cyc;
+      if (G.wildT >= CONFIG.wild.days * CONFIG.wild.dayMs + CONFIG.wild.beatBeforeSignMs && !G.signShown) rollSign();
+      break;
+    }
+
+    case "reveal": {
+      G.revealT += dt;
+      const R = CONFIG.reveal;
+      const i = G.revealI;
+      if (i < TASTERS.length) {
+        if (G.tasterState === "sip" && G.revealT >= R.sipMs) { G.tasterState = "anticip"; G.revealT = 0; }
+        else if (G.tasterState === "anticip" && G.revealT >= R.anticipMs) {
+          G.tasterState = "react"; G.revealT = 0; resolveTaster();
+        } else if (G.tasterState === "react" && G.revealT >= R.reactMs + R.gapMs) {
+          G.revealI++; G.tasterState = "sip"; G.revealT = 0;
+          if (G.revealI >= TASTERS.length) { setPhase("wrap"); G.phaseT = 0; }
+        }
+      }
+      break;
+    }
+
+    case "wrap":
+      if (G.phaseT > 700) finishReveal();
+      break;
+
+    case "result":
+      G.resultT += dt;
+      break;
+  }
+}
+
+/* ---- Draw helpers ---------------------------------------------------------------- */
+function rect(x, y, w, h, color) { ctx.fillStyle = color; ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h)); }
+function outline(x, y, w, h, color, lw) {
+  ctx.strokeStyle = color; ctx.lineWidth = lw || 1;
+  ctx.strokeRect(Math.round(x) + 0.5, Math.round(y) + 0.5, Math.round(w), Math.round(h));
+}
+function text(str, x, y, color, size, align) {
+  ctx.fillStyle = color || PAL.ink;
+  ctx.font = (size || 8) + 'px "Courier New", monospace';
+  ctx.textAlign = align || "left";
+  ctx.textBaseline = "top";
+  ctx.fillText(str, Math.round(x), Math.round(y));
+  ctx.textAlign = "left";
+}
+function hint(str, y) {
+  const w = str.length * 5.2 + 14;
+  rect(W / 2 - w / 2, y - 3, w, 14, PAL.paper);
+  outline(W / 2 - w / 2, y - 3, w, 14, PAL.ink);
+  text(str, W / 2, y, PAL.ink, 8, "center");
+}
+function button(x, y, w, h, label, action, accent) {
+  rect(x, y, w, h, PAL.paper);
+  outline(x, y, w, h, accent ? PAL.accent : PAL.ink, accent ? 2 : 1);
+  text(label, x + w / 2, y + h / 2 - 4, PAL.ink, 8, "center");
+  buttons.push({ x: x, y: y, w: w, h: h, action: action, phase: G.phase, overlay: G.overlay });
+}
+function dialogueBox() {
+  if (!dialogue) return;
+  const line = dialogue.text.slice(0, Math.floor(dialogue.shown));
+  const w = Math.min(340, 12 + line.length * 5.2);
+  rect(10, 8, w, 18, PAL.paper);
+  outline(10, 8, w, 18, PAL.ink);
+  text(line, 16, 13, PAL.ink, 8);
+}
+function bloom(x, y, color, n) {
+  for (let i = 0; i < (REDUCED ? Math.ceil(n / 4) : n); i++) {
+    const a = (i / n) * Math.PI * 2;
+    particles.push({ x: x, y: y, vx: Math.cos(a) * 0.05, vy: Math.sin(a) * 0.05 - 0.01,
+      life: 0, maxLife: 600 + Math.random() * 400, color: color, size: 2 });
+  }
+}
+
+/* ---- The kitchen (static background) ---------------------------------------------- */
+function drawScene() {
+  const p = (G.phase === "reveal" || G.phase === "wrap" || G.phase === "result") ? IMG.tasting
+    : G.phase === "wild" ? (G.dayNight < 0.34 ? IMG.labDay : G.dayNight < 0.67 ? IMG.labDusk : IMG.labNight)
+    : IMG.labDay;
+  if (p) ctx.drawImage(p, 0, 0, W, H);
+  else rect(0, 0, W, H, PAL.ink);
+}
+
+function drawJar() {
+  if (G.phase === "reveal" || G.phase === "wrap" || G.phase === "result") {
+    // the finished batch rests at the left end of the tasting table
+    const jx = 36, jy = 168;
+    rect(jx - 3, jy - 7, 34, 9, PAL.paper);
+    outline(jx - 3, jy - 7, 34, 9, PAL.ink);
+    rect(jx, jy, 28, 34, PAL.glass);
+    rect(jx + 2, jy + 8, 24, 24, drinkTone());
+    outline(jx, jy, 28, 34, PAL.ink);
+    return;
+  }
+  // lab phases: liquid fills inside the plate's painted big jar
+  const fillH = Math.round(PLATE_JAR.h * (0.45 + 0.5 * Math.max(G.jarFill, 0.4)));
+  rect(PLATE_JAR.x, PLATE_JAR.y, PLATE_JAR.w, PLATE_JAR.h, PAL.glass);   // headspace reads as glass
+  rect(PLATE_JAR.x, PLATE_JAR.y + PLATE_JAR.h - fillH, PLATE_JAR.w, fillH, drinkTone());
+  rect(PLATE_JAR.x, PLATE_JAR.y + PLATE_JAR.h - fillH, PLATE_JAR.w, 2, PAL.paper2);
+  if (G.phase === "wild" && !REDUCED) {
+    const t = performance.now() / 300;
+    for (let i = 0; i < 4; i++) {
+      const bx = PLATE_JAR.x + 10 + i * 20 + Math.sin(t + i) * 2;
+      const by = PLATE_JAR.y + PLATE_JAR.h - 8 - ((t * 10 + i * 17) % (PLATE_JAR.h - 16));
+      rect(bx, by, 2, 2, PAL.ice);
+    }
+  }
+}
+
+/* ---- Tasters ------------------------------------------------------------------------ */
+// flight-glass anchors on the tasting plate (480x270 game coords)
+const GLASS_X = [122, 244, 361];
+const GLASS_TOP = 132;
+const NAME_Y = 206;
+function drawTaster(i) {
+  const x = GLASS_X[i], t = TASTERS[i];
+  const active = G.phase === "reveal" && G.revealI === i;
+  const reacted = G.reactions.length > i;
+  // the sip reads as a glint lifting off the glass
+  if (active && G.tasterState !== "idle") {
+    rect(x - 5, GLASS_TOP - 6, 10, 3, PAL.ice);
+    rect(x - 2, GLASS_TOP - 12, 4, 6, PAL.glass);
+  }
+  // anticipation shimmer
+  if (active && G.tasterState === "anticip" && !REDUCED) {
+    const tt = performance.now() / 160;
+    for (let k = 0; k < 3; k++) {
+      const sx = x - 4 + ((k * 5 + Math.floor(tt)) % 10);
+      rect(sx, GLASS_TOP - 16 - ((tt * 3 + k * 4) % 8), 1, 1, PAL.ice);
+    }
+  }
+  // reaction chip
+  if (reacted) {
+    const r = G.reactions[i];
+    const word = r === "wow" ? "WHAT." : r === "nod" ? "oh!" : r === "splash" ? "SPLASHED" : "…hm.";
+    const col = r === "wow" ? PAL.pinkD : r === "nod" ? PAL.deep : PAL.eveMid;
+    const bob = REDUCED ? 0 : Math.sin(performance.now() / 200 + i) * 2;
+    rect(x - 22, GLASS_TOP - 34 + bob, 44, 12, PAL.paper);
+    outline(x - 22, GLASS_TOP - 34 + bob, 44, 12, PAL.ink);
+    text(word, x, GLASS_TOP - 31 + bob, col, 8, "center");
+  }
+  // name chip on the table front
+  rect(x - 27, NAME_Y, 54, 11, PAL.ink);
+  text(t.name, x, NAME_Y + 2, PAL.paper2, 7, "center");
+  if (active && G.tasterState === "anticip") text("…", x, GLASS_TOP - 24, PAL.paper, 10, "center");
+}
+
+/* ---- Phase: assemble ------------------------------------------------------------------ */
+function card(x, y, w, h, item, selected, badge) {
+  rect(x, y, w, h, selected ? PAL.paper : PAL.paper2);
+  outline(x, y, w, h, selected ? PAL.accent : PAL.ink, selected ? 2 : 1);
+  rect(x + 4, y + 4, 10, 10, item.col);
+  outline(x + 4, y + 4, 10, 10, PAL.ink);
+  text(item.name, x + w / 2, y + 16, PAL.ink, 7, "center");
+  // mini axis pips
+  const axes = ["sweet", "tart", "wild"];
+  for (let a = 0; a < 3; a++) {
+    for (let p = 0; p < 3; p++) {
+      rect(x + 8 + a * 22 + p * 5, y + h - 9, 3, 4, p < item[axes[a]] ? AXIS_COLORS[axes[a]] : PAL.eveMid);
+    }
+  }
+  if (badge) {
+    rect(x + w - 34, y + 2, 34, 9, PAL.pink);
+    text("fresh", x + w - 17, y + 3, PAL.ink, 7, "center");
+  }
+}
+
+function drawAssemble() {
+  rect(0, 0, W, H, "rgba(36,27,18,0.35)");
+  text("ASSEMBLE THE BATCH", W / 2, 30, PAL.paper, 10, "center");
+  text("base", 62, 52, PAL.paper2, 8); text("fruit", 208, 52, PAL.paper2, 8); text("accent", 360, 52, PAL.paper2, 8);
+  BASES.forEach((b, i) => {
+    const x = 24, y = 62 + i * 40;
+    card(x, y, 116, 36, b, G.picks.base === i, false);
+    buttons.push({ x: x, y: y, w: 116, h: 36, phase: "assemble", overlay: null,
+      action: () => { G.picks.base = i; Analytics.log("pick_base", { id: b.id }); } });
+  });
+  FRUITS.forEach((f, i) => {
+    const x = 182, y = 62 + i * 40;
+    card(x, y, 116, 36, f, G.picks.fruit === i, i === G.freshFruit);
+    buttons.push({ x: x, y: y, w: 116, h: 36, phase: "assemble", overlay: null,
+      action: () => { G.picks.fruit = i; Analytics.log("pick_fruit", { id: f.id, fresh: i === G.freshFruit }); } });
+  });
+  ACCENTS.forEach((a, i) => {
+    const x = 340, y = 62 + i * 40;
+    card(x, y, 116, 36, a, G.picks.accent === i, false);
+    buttons.push({ x: x, y: y, w: 116, h: 36, phase: "assemble", overlay: null,
+      action: () => { G.picks.accent = i; Analytics.log("pick_accent", { id: a.id }); } });
+  });
+
+  // live profile preview (the skill is reading this)
+  if (allPicked()) {
+    const p = computeProfile();
+    rect(24, 194, 300, 34, PAL.paper);
+    outline(24, 194, 300, 34, PAL.ink);
+    AXIS_LABELS.forEach((a, i) => {
+      const bx = 34 + i * 74;
+      text(a, bx, 199, PAL.eveMid, 7);
+      for (let k = 0; k < 8; k++) rect(bx, 208 + k * 0 + 0, 0, 0, PAL.ink);   // noop keep grid aligned
+      for (let k = 0; k < 8; k++) rect(bx + k * 7, 208, 5, 5, k < p[a] ? AXIS_COLORS[a] : PAL.paper2);
+    });
+    const key = comboKey();
+    const known = G.book.has(key), named = NAMED_RECIPES[key];
+    text(named ? "★ " + named : known ? recipeName(key) : "??? — undiscovered combination",
+         340, 200, named ? PAL.deep : PAL.eveMid, 8);
+    button(340, 212, 116, 16, "bottle it →", lockRecipe, true);
+  } else {
+    text("pick one from each column", W / 2, 204, PAL.paper2, 8, "center");
+  }
+  button(398, 30, 70, 13, "recipe book", () => { G.overlay = "book"; }, false);
+  text("day " + (G.batchNo + 1) + " · market fresh: " + FRUITS[G.freshFruit].name, 12, 30, PAL.paper2, 7);
+}
+
+/* ---- Recipe book + almanac overlays ----------------------------------------------------- */
+function drawBook() {
+  rect(0, 0, W, H, "rgba(36,27,18,0.75)");
+  rect(60, 24, 360, 222, PAL.paper);
+  outline(60, 24, 360, 222, PAL.ink, 2);
+  text("THE RECIPE BOOK", W / 2, 32, PAL.ink, 10, "center");
+  text(G.book.size + "/18 discovered", W / 2, 46, PAL.eveMid, 8, "center");
+  let i = 0;
+  for (const b of BASES) for (const f of FRUITS) for (const a of ACCENTS) {
+    const key = b.id + "-" + f.id + "-" + a.id;
+    const col = i % 3, row = Math.floor(i / 3);
+    const x = 76 + col * 116, y = 58 + row * 30;
+    const known = G.book.has(key), named = NAMED_RECIPES[key];
+    if (known || named) {
+      rect(x, y, 108, 26, PAL.paper2);
+      outline(x, y, 108, 26, PAL.ink);
+      rect(x + 3, y + 3, 8, 8, f.col); outline(x + 3, y + 3, 8, 8, PAL.ink);
+      text(recipeName(key), x + 14, y + 4, PAL.ink, 7);
+      text(named ? "signature" : "discovered", x + 14, y + 14, PAL.eveMid, 7);
+    } else {
+      rect(x, y, 108, 26, PAL.paper2);
+      outline(x, y, 108, 26, PAL.eveMid);
+      // silhouette: dark bottle shape
+      rect(x + 5, y + 4, 6, 16, PAL.eveMid);
+      rect(x + 6, y + 2, 4, 3, PAL.eveMid);
+      text("???", x + 16, y + 4, PAL.eveMid, 8);
+      text("undiscovered", x + 16, y + 14, PAL.glass, 7);
+    }
+    i++;
+  }
+  text("tap anywhere to close", W / 2, 232, PAL.eveMid, 7, "center");
+}
+
+function drawAlmanac() {
+  rect(0, 0, W, H, "rgba(36,27,18,0.75)");
+  rect(70, 34, 340, 200, PAL.paper);
+  outline(70, 34, 340, 200, PAL.ink, 2);
+  text("THE KITCHEN ALMANAC", W / 2, 42, PAL.ink, 10, "center");
+  text("every sign the jar can show, and its odds — nothing is hidden", W / 2, 56, PAL.eveMid, 7, "center");
+  SIGNS.forEach((s, i) => {
+    const y = 70 + i * 24;
+    text(s.name, 84, y, PAL.ink, 8);
+    text(s.odds, 200, y, PAL.deep, 8);
+    text(s.hint, 232, y, PAL.eveMid, 7);
+  });
+  text("geyser risk at fizz " + GEYSER_AT + "+ — burping early kills it", W / 2, 196, PAL.deep, 8, "center");
+  text("tap anywhere to close", W / 2, 214, PAL.eveMid, 7, "center");
+}
+
+/* ---- Phase: execute (the pour) ------------------------------------------------------------- */
+function drawExecute() {
+  if (G.hold) {
+    const sx = POUR_MOUTH.x;
+    for (let y = POUR_MOUTH.y - 40; y < POUR_MOUTH.y - 4; y += 4) rect(sx + ((y / 4) % 2), y, 2, 3, PAL.amber[1]);
+    rect(sx - 14, POUR_MOUTH.y - 56, 22, 16, PAL.glass);
+    rect(sx - 12, POUR_MOUTH.y - 52, 18, 10, PAL.amber[1]);
+    outline(sx - 14, POUR_MOUTH.y - 56, 22, 16, PAL.ink);
+  }
+  rect(METER.x - 2, METER.y - 2, METER.w + 4, METER.h + 4, PAL.ink);
+  rect(METER.x, METER.y, METER.w, METER.h, PAL.paper);
+  const bx = METER.x + CONFIG.execute.bandCenter * METER.w;
+  const bw = CONFIG.execute.bandWidth * METER.w;
+  rect(bx - bw / 2, METER.y, bw, METER.h, PAL.paper2);
+  outline(bx - bw / 2, METER.y, bw, METER.h, PAL.accent);
+  const mx = METER.x + sweepPos() * METER.w;
+  rect(mx - 1, METER.y - 3, 3, METER.h + 6, PAL.accent);
+  hint(G.pourDone ? "the pour is in." : G.hold ? "release in the band!" : "HOLD to pour (space / touch)", METER.y - 20);
+}
+
+/* ---- Phase: wild ferment ---------------------------------------------------------------------- */
+function drawWild() {
+  const day = Math.min(CONFIG.wild.days, Math.floor(G.wildT / CONFIG.wild.dayMs) + 1);
+  rect(W - 84, 8, 56, 14, PAL.paper);
+  outline(W - 84, 8, 56, 14, PAL.ink);
+  text("Day " + day + "/" + CONFIG.wild.days, W - 56, 11, PAL.ink, 8, "center");
+  button(398, 30, 70, 13, "almanac", () => { G.overlay = "almanac"; }, false);
+  if (G.signShown) {
+    const s = SIGNS[G.sign];
+    rect(90, 66, 300, 56, PAL.paper);
+    outline(90, 66, 300, 56, PAL.ink, 2);
+    text("THE JAR SHOWS: " + s.name.toUpperCase(), W / 2, 74, PAL.deep, 9, "center");
+    text(s.hint, W / 2, 88, PAL.eveMid, 8, "center");
+    text("one response — choose:", W / 2, 100, PAL.ink, 8, "center");
+    RESPONSES.forEach((r, i) => {
+      button(74 + i * 116, 128, 108, 24, r.name, () => chooseResponse(i), i === 0);
+      text(r.hint, 74 + i * 116 + 54, 156, PAL.paper2, 7, "center");
+    });
+  } else {
+    hint("the kitchen breathes. day becomes night becomes day.", H - 16);
+  }
+}
+
+/* ---- Phase: reveal ----------------------------------------------------------------------------- */
+function drawReveal() {
+  for (let i = 0; i < TASTERS.length; i++) drawTaster(i);
+  // multiplier — the Balatro tick (above the fridge, clear of the scene)
+  const pop = G.tickT >= 0 && !REDUCED ? 1 + 0.35 * Math.sin(Math.min(1, G.tickT / CONFIG.reveal.tickMs) * Math.PI) : 1;
+  ctx.save();
+  ctx.translate(430, 44); ctx.scale(pop, pop);
+  rect(-34, -12, 68, 22, PAL.ink);
+  rect(-32, -10, 66, 18, PAL.paper);
+  text("×" + G.multShown.toFixed(1), 0, -4, PAL.deep, 12, "center");
+  ctx.restore();
+  text("crowd", 430, 60, PAL.eveMid, 7, "center");
+  if (G.geyser && G.revealI === TASTERS.length - 1 && G.tasterState !== "react") {
+    hint("the fizz is climbing…", H - 16);
+  }
+}
+
+/* ---- Phase: result -------------------------------------------------------------------------------- */
+function drawResult() {
+  for (let i = 0; i < TASTERS.length; i++) drawTaster(i);
+  const key = comboKey();
+  rect(118, 40, 244, 168, PAL.paper);
+  outline(118, 40, 244, 168, PAL.ink, 2);
+  text(recipeName(key), W / 2, 48, PAL.ink, 10, "center");
+  if (G.newRecipe) {
+    rect(W / 2 - 22, 62, 44, 11, PAL.pink);
+    outline(W / 2 - 22, 62, 44, 11, PAL.ink);
+    text("NEW!", W / 2, 64, PAL.ink, 8, "center");
+  }
+  const p = G.profile;
+  AXIS_LABELS.forEach((a, i) => {
+    const y = 80 + i * 12;
+    text(a, 136, y, PAL.eveMid, 7);
+    for (let k = 0; k < 8; k++) rect(172 + k * 8, y, 6, 6, k < p[a] ? AXIS_COLORS[a] : PAL.paper2);
+  });
+  // reaction row (Wordle-style)
+  const symCol = { meh: PAL.glass, nod: PAL.amber[1], wow: PAL.pink, splash: PAL.amber[2] };
+  G.reactions.forEach((r, i) => {
+    rect(196 + i * 32, 126, 24, 24, symCol[r]);
+    outline(196 + i * 32, 126, 24, 24, PAL.ink);
+  });
+  text("×" + G.mult.toFixed(1) + "   " + G.score + " pts", W / 2, 158, PAL.deep, 10, "center");
+  text(rating(), W / 2, 174, PAL.ink, 9, "center");
+  if (G.resultT > CONFIG.result.minReadMs) {
+    button(134, 188, 100, 16, G.copied ? "copied ✓" : "copy share card", () => {
+      const s = shareCard();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(s).then(() => { G.copied = true; }).catch(() => {});
+      }
+      Analytics.log("share_card_copied", { batch: G.batchNo });
+    }, false);
+    button(246, 188, 100, 16, "brew another", startRun, true);
+    button(352, 188, 96, 16, "continue \u2192", () => { location.href = "../gauntlet/"; }, true);
+  }
+}
+
+/* ---- Frame ----------------------------------------------------------------------------------------- */
+function drawAll() {
+  ctx.save();
+  if (G.shake > 0) ctx.translate((Math.random() - 0.5) * 6, (Math.random() - 0.5) * 6);
+  buttons = [];
+  drawScene();
+  switch (G.phase) {
+    case "intro":
+      rect(0, 0, W, H, "rgba(36,27,18,0.5)");
+      rect(110, 66, 260, 128, PAL.paper);
+      outline(110, 66, 260, 128, PAL.ink, 2);
+      text("THE LAB", W / 2, 78, PAL.ink, 14, "center");
+      text("one batch = one run.", W / 2, 102, PAL.ink, 8, "center");
+      text("build a recipe, pour it true,", W / 2, 114, PAL.ink, 8, "center");
+      text("read the jar, face the table.", W / 2, 126, PAL.ink, 8, "center");
+      text(G.book.size > 0 ? "the book holds " + G.book.size + "/18 recipes" : "18 recipes wait to be discovered", W / 2, 144, PAL.eveMid, 8, "center");
+      button(190, 162, 100, 18, "start brewing", startRun, true);
+      break;
+    case "assemble": drawAssemble(); break;
+    case "execute":  drawExecute();  break;
+    case "wild":     drawWild();     break;
+    case "reveal":
+    case "wrap":     drawReveal();   break;
+    case "result":   drawResult();   break;
+  }
+  for (const p of particles) {
+    ctx.globalAlpha = 1 - p.life / p.maxLife;
+    rect(p.x, p.y, p.size, p.size, p.color);
+  }
+  ctx.globalAlpha = 1;
+  if (G.phase !== "intro") dialogueBox();
+  if (G.overlay === "book") drawBook();
+  if (G.overlay === "almanac") drawAlmanac();
+  ctx.restore();
+}
+
+let lastFrameAt = performance.now();
+function frame(now) { lastFrameAt = now; update(now); drawAll(); requestAnimationFrame(frame); }
+requestAnimationFrame(frame);
+setInterval(() => {
+  if (performance.now() - lastFrameAt > 250) update(performance.now());
+}, 100);
+</script>
+</body>
+</html>

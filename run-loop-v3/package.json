@@ -1,0 +1,9 @@
+{
+  "name": "run-loop-v3",
+  "private": true,
+  "version": "0.1.0",
+  "description": "The Lab — run loop v3 (The Flavor Party pilot)",
+  "scripts": {
+    "dev": "node serve.js"
+  }
+}

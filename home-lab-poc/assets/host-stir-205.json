@@ -1,0 +1,25 @@
+{
+  "clip": "host-stir",
+  "version": "v1",
+  "anchor": "anchor-idle.png",
+  "strip": "host-stir-strip-205.png",
+  "native_frame_size": [64, 205],
+  "frames": 6,
+  "fps": 8,
+  "loop": true,
+  "frame_durations_ms": [125, 125, 125, 125, 125, 125],
+  "pose_order": ["stir cycle — spoon tip on 6-point ellipse (rx3, ry2) around jar-interior center (56,72)"],
+  "paired_items": ["items/item-jar-open.png", "items/item-jar-swirl.png", "items/item-jar.png"],
+  "production": "NO new AI generation — base = frames/pour/pour-02.png with bottle + glass components zone- erased; open ferment jar (extracted from canonical plate's table vessels, quantized, bail removed, dark mouth) HELD in the far hand (replaces the glass — held-vessel stir per real home-lab practice); synthetic skin knuckles wrap the jar's right edge (far-hand fingers were interleaved with the erased glass comp); wooden spoon drawn programmatically (pivot 45,53 in the near fist; bowl 7x9) under the preserved fist sliver; 6 tip positions on an ellipse; jar swirl = recolor-only amber shimmer (bright pattern shifts 2px left + 1px down on alternating frames — no pixel displacement, no silhouette holes)",
+  "style_scores_vs_canonical_plate": {
+    "sprite_qc": "PASS 10/10 (geometry, scale 205px, 0 edge clip, palette 100%, accents 0%, pink 0%, 0 off-palette, 21 colors, 0% AA, loop seam 1.03)",
+    "items": "item-jar / item-jar-open / item-jar-swirl all PASS with item size overrides (20x50 canvas, 1px margins)"
+  },
+  "composite_contract": { "plate": "assets/art-direction/ai-scene-lab-roomscale-flat-v2.png", "upscale": "x4 NEAREST", "anchor_point": { "cx": 900, "feet_y": 1080 }, "shadow": "tools/plate_shadow.py multiply cast+contact", "note": "jar is baked in-frame (held vessel, burp precedent); scene staging needs no furniture alignment" },
+  "known_limits": [
+    "preview GIF uses a neutral stage, not the plate (held jar makes staging trivial; plate composite available on request)",
+    "body is static through the loop — a 1px effort-bob lever is open if the user wants more life",
+    "swirl is a 2-state shimmer, not a true liquid sim — matches the 8fps chunky language"
+  ],
+  "palette_lock": "full 23-hex master palette"
+}
